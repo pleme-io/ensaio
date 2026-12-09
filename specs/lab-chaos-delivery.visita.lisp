@@ -74,7 +74,7 @@ spec:
               :action (:delete-pod (:namespace "lab" :selector "app=producer" :pick one :seed 3 :timeout "2m"))))
   :assertions ((:id "delivered" :kind DeliveryLedger :target "sinks" :target-namespace "lab"
                 :selector "app=producer" :container "producer"
-                :command ("verify-ledger" "--json") :planted-gap "planted-0" :max-duplicates 10))
+                :command ("verify-ledger" "--json") :planted-gap "1/0/42" :max-duplicates 10))
   :steps ((:place "space") (:place "fence") (:place "hardware") (:place "engine") (:place "workload")
           (:phase "faults")
           (:schedule (:seed 7 :duration "20m" :interval ("45s" "120s") :hold ("30s" "90s")

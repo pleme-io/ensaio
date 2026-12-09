@@ -1,10 +1,13 @@
+use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 use serde::Serialize;
+use serde_json::json;
+use vendaval::{FaultSpec, FaultTemplate, ScheduleSpec};
 
-use super::chaos::SplitMix;
-use super::faults::Schedule;
-use super::spec::{Step, VisitaSpec};
+use super::faults::{IoFault, NetworkFault, Schedule, Sig};
+use super::spec::{Action, Step, VisitaSpec};
+use crate::fixture::{Cleanup, Fixture};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleInput {
@@ -12,8 +15,8 @@ pub struct ScheduleInput {
     pub duration: Duration,
     pub interval: (Duration, Duration),
     pub hold: (Duration, Duration),
-    pub faults: Vec<String>,
-    pub max_concurrent: usize,
+    pub faults: Vec<(String, FaultSpec)>,
+    pub max_concurrent: u32,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
@@ -33,64 +36,125 @@ impl Event {
 }
 
 pub trait FaultScheduler {
-    fn events(&self, input: &ScheduleInput) -> Vec<Event>;
+    fn events(&self, input: &ScheduleInput) -> Result<Vec<Event>, String>;
 }
 
-pub struct SeededScheduler;
+pub struct VendavalScheduler;
 
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn between(rng: &mut SplitMix, (lo, hi): (Duration, Duration)) -> u64 {
-    let (lo, hi) = (millis(lo), millis(hi));
-    lo + rng.below(hi.saturating_sub(lo).saturating_add(1))
+fn nz64(what: &str, d: Duration) -> Result<NonZeroU64, String> {
+    NonZeroU64::new(millis(d)).ok_or_else(|| format!("{what} is zero"))
 }
 
-impl FaultScheduler for SeededScheduler {
-    fn events(&self, s: &ScheduleInput) -> Vec<Event> {
-        let mut rng = SplitMix::new(s.seed);
-        let end = millis(s.duration);
-        let mut out = Vec::new();
-        let mut active: Vec<(u64, String)> = Vec::new();
-        let mut next = between(&mut rng, s.interval);
-        loop {
-            active.sort();
-            let earliest = active.first().map(|(e, _)| *e);
-            if earliest.is_some_and(|e| e <= next) {
-                let (at_ms, fault) = active.remove(0);
-                out.push(Event::Stop { at_ms, fault });
+fn identity(f: &FaultSpec) -> FaultSpec {
+    f.clone().with_duration_ms(0)
+}
+
+impl FaultScheduler for VendavalScheduler {
+    fn events(&self, s: &ScheduleInput) -> Result<Vec<Event>, String> {
+        let (hold_min, hold_max) = (millis(s.hold.0), millis(s.hold.1));
+        let templates: Vec<FaultTemplate> = s
+            .faults
+            .iter()
+            .map(|(_, f)| {
+                let mut t =
+                    FaultTemplate::new(NonZeroU32::MIN, f.clone().with_duration_ms(hold_min));
+                if f.duration_ms().is_some() {
+                    t.max_duration_ms = Some(hold_max);
+                }
+                t
+            })
+            .collect();
+        let spec = ScheduleSpec {
+            seed: s.seed,
+            duration_ms: nz64(":duration", s.duration)?,
+            min_interval_ms: nz64(":interval min", s.interval.0)?,
+            max_interval_ms: nz64(":interval max", s.interval.1)?,
+            max_concurrency: NonZeroU32::new(s.max_concurrent)
+                .ok_or(":max-concurrent 0 places nothing")?,
+            templates,
+        };
+        let plan = spec.generate().map_err(|e| e.to_string())?;
+        let mut busy: Vec<(u64, String)> = Vec::new();
+        let mut out: Vec<(u64, u8, Event)> = Vec::new();
+        for ev in &plan.events {
+            let id = identity(&ev.fault);
+            let Some((name, _)) = s.faults.iter().find(|(_, f)| identity(f) == id) else {
+                return Err(format!(
+                    "the generator produced a fault no :faults entry declares: {}",
+                    ev.fault.tag()
+                ));
+            };
+            busy.retain(|(end, _)| *end > ev.start_ms);
+            if busy.iter().any(|(_, n)| n == name) {
                 continue;
             }
-            if next >= end {
-                break;
-            }
-            let idle: Vec<&String> = s
-                .faults
-                .iter()
-                .filter(|f| !active.iter().any(|(_, a)| a == *f))
-                .collect();
-            if active.len() < s.max_concurrent && !idle.is_empty() {
-                let i = usize::try_from(rng.below(idle.len() as u64)).unwrap_or(0);
-                let fault = idle[i].clone();
-                let stop = (next + between(&mut rng, s.hold)).min(end);
-                out.push(Event::Start {
-                    at_ms: next,
-                    fault: fault.clone(),
-                });
-                active.push((stop.max(next + 1), fault));
-            }
-            next += between(&mut rng, s.interval).max(1);
+            let end = ev.end_ms.max(ev.start_ms);
+            busy.push((end, name.clone()));
+            out.push((
+                ev.start_ms,
+                1,
+                Event::Start {
+                    at_ms: ev.start_ms,
+                    fault: name.clone(),
+                },
+            ));
+            out.push((
+                end,
+                if end == ev.start_ms { 2 } else { 0 },
+                Event::Stop {
+                    at_ms: end,
+                    fault: name.clone(),
+                },
+            ));
         }
-        active.sort();
-        for (at_ms, fault) in active {
-            out.push(Event::Stop { at_ms, fault });
-        }
-        out
+        out.sort_by_key(|(at, order, _)| (*at, *order));
+        Ok(out.into_iter().map(|(_, _, e)| e).collect())
     }
 }
 
-pub fn input(s: &Schedule) -> Result<ScheduleInput, String> {
+pub fn fault_spec(name: &str, f: &Fixture) -> Result<FaultSpec, String> {
+    let held = !matches!(f.cleanup, Cleanup::Transient { .. });
+    let tag = match &f.action {
+        Some(Action::NetworkChaos { fault, .. }) => match fault {
+            NetworkFault::Partition { .. } => "network_partition",
+            NetworkFault::Loss { .. } => "network_loss",
+            NetworkFault::Delay { .. } => "network_latency",
+            NetworkFault::Bandwidth { .. } => "network_bandwidth",
+            NetworkFault::Dns { .. } => "dns_failure",
+        },
+        Some(Action::IoChaos { fault, methods, .. }) => match fault {
+            IoFault::Fault { .. } if methods.iter().any(|m| m == "fsync") => "fsync_failure",
+            _ => "disk_io_latency",
+        },
+        Some(Action::Partition { .. }) => "network_partition",
+        Some(Action::TimeChaos { .. }) => "clock_skew",
+        Some(Action::StressChaos { .. }) => "resource_pressure",
+        Some(Action::FillDisk { .. }) => "disk_fill",
+        Some(
+            Action::PodChaos { .. }
+            | Action::Signal {
+                signal: Sig::Stop, ..
+            },
+        ) => "pod_pause",
+        Some(Action::Ec2ForceStop { .. }) => "node_hard_reset",
+        Some(Action::DeletePod { .. } | Action::Signal { .. }) => "pod_kill",
+        _ if held => "dependency_outage",
+        _ => "pod_kill",
+    };
+    let key = if tag == "network_partition" {
+        "a"
+    } else {
+        "target"
+    };
+    FaultSpec::from_json(json!({ tag: { key: name } }))
+        .map_err(|e| format!("fault `{name}` as a {tag}: {e}"))
+}
+
+pub fn input(s: &Schedule, spec: &VisitaSpec) -> Result<ScheduleInput, String> {
     let d = |x: &str| humantime::parse_duration(x).map_err(|e| format!("`{x}`: {e}"));
     let pair = |key: &str, v: &[String]| -> Result<(Duration, Duration), String> {
         match v {
@@ -110,35 +174,42 @@ pub fn input(s: &Schedule) -> Result<ScheduleInput, String> {
         Some(h) => pair("hold", h)?,
         None => interval,
     };
-    let max_concurrent = usize::try_from(s.max_concurrent.unwrap_or(1)).unwrap_or(1);
+    let max_concurrent = s.max_concurrent.unwrap_or(1);
     if max_concurrent == 0 {
         return Err(":max-concurrent 0 places nothing".into());
     }
     if s.faults.is_empty() {
         return Err(":faults is empty".into());
     }
-    let mut seen = std::collections::BTreeSet::new();
-    for f in &s.faults {
-        if !seen.insert(f) {
-            return Err(format!(":faults names `{f}` twice"));
+    let mut faults = Vec::new();
+    for name in &s.faults {
+        if faults.iter().any(|(n, _)| n == name) {
+            return Err(format!(":faults names `{name}` twice"));
         }
+        let f = spec
+            .fixtures
+            .iter()
+            .find(|x| &x.name == name)
+            .ok_or_else(|| format!("fault `{name}` is no fixture"))?;
+        faults.push((name.clone(), fault_spec(name, f)?));
     }
     Ok(ScheduleInput {
         seed: s.seed,
         duration: d(&s.duration)?,
         interval,
         hold,
-        faults: s.faults.clone(),
+        faults,
         max_concurrent,
     })
 }
 
 #[must_use]
 pub fn steps(s: &ScheduleInput, events: &[Event]) -> Vec<Step> {
+    let names: Vec<&str> = s.faults.iter().map(|(n, _)| n.as_str()).collect();
     let mut out = vec![Step::Phase(format!(
         "schedule seed={} faults={} max-concurrent={}",
         s.seed,
-        s.faults.join(","),
+        names.join(","),
         s.max_concurrent
     ))];
     let mut t = 0u64;
@@ -168,19 +239,10 @@ impl VisitaSpec {
                 expanded.push(step.clone());
                 continue;
             };
-            let input = match input(s) {
-                Ok(x) => x,
-                Err(e) => {
-                    errs.push(format!("step {i} :schedule: {e}"));
-                    continue;
-                }
-            };
-            for f in &input.faults {
-                if !self.fixtures.iter().any(|x| &x.name == f) {
-                    errs.push(format!("step {i} :schedule: fault `{f}` is no fixture"));
-                }
+            match input(s, self).and_then(|inp| Ok(steps(&inp, &scheduler.events(&inp)?))) {
+                Ok(more) => expanded.extend(more),
+                Err(e) => errs.push(format!("step {i} :schedule: {e}")),
             }
-            expanded.extend(steps(&input, &scheduler.events(&input)));
         }
         if errs.is_empty() {
             self.steps = expanded;

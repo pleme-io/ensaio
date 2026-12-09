@@ -85,6 +85,7 @@ blake3 = { version = "1" }
 # on an unchanged sibling waits for a version never published — owed fix in
 # pleme-io/actions cargo-publish-each-member). Switch to a version then.
 breathe-resize = { git = "https://github.com/pleme-io/breathe", rev = "a6fa645765c96f27836abaadb9a0231435c51c94" }
+vendaval = { git = "https://github.com/pleme-io/vendaval", rev = "8db74cf4ed32831b4b1fbe5e061bcad93071e25b" }
 
 shikumi = { version = "0.1.1082", features = ["cli"] }
 guardrail = "0.1.21"

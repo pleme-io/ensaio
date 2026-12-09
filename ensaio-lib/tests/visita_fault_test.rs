@@ -7,8 +7,8 @@ use ensaio::visita::cli::prepare;
 use ensaio::visita::command::{Evidence, Exec, Operator, Runner};
 use ensaio::visita::config::{AwsAccess, FixtureClass, VisitaConfig};
 use ensaio::visita::faults::{Direction, Pick};
-use ensaio::visita::ledger::{self, LedgerChecker, SetChecker};
-use ensaio::visita::schedule::{self, FaultScheduler, SeededScheduler};
+use ensaio::visita::ledger::{self, LedgerChecker, VendavalChecker};
+use ensaio::visita::schedule::{self, FaultScheduler, VendavalScheduler};
 use ensaio::visita::{Action, OperatorEnvironment, Step, VisitaSpec, run};
 use ensaio::{CertVerdict, Verdict, load_one};
 use serde_json::{Value, json};
@@ -1488,32 +1488,6 @@ fn a_schedule_expands_at_load_into_ordinary_steps_reproducibly() {
 }
 
 #[test]
-fn the_seeded_scheduler_never_exceeds_max_concurrent() {
-    let s: ensaio::visita::faults::Schedule = serde_json::from_value(json!({
-        "seed": 5, "duration": "30m", "interval": ["5s", "40s"], "hold": ["60s", "300s"],
-        "faults": ["a", "b", "c", "d"], "maxConcurrent": 2
-    }))
-    .unwrap();
-    let input = schedule::input(&s).unwrap();
-    let events = SeededScheduler.events(&input);
-    let mut active: Vec<String> = Vec::new();
-    let mut peak = 0;
-    for e in &events {
-        match e {
-            schedule::Event::Start { fault, .. } => {
-                assert!(!active.contains(fault), "{fault} started twice");
-                active.push(fault.clone());
-            }
-            schedule::Event::Stop { fault, .. } => active.retain(|a| a != fault),
-        }
-        peak = peak.max(active.len());
-    }
-    assert_eq!(peak, 2);
-    assert!(active.is_empty());
-    assert!(events.windows(2).all(|w| w[0].at_ms() <= w[1].at_ms()));
-}
-
-#[test]
 fn a_bad_schedule_is_refused_at_load() {
     let cfg = registry();
     let fixtures = format!("{DELETE} {PARTITION}");
@@ -1539,67 +1513,185 @@ fn a_bad_schedule_is_refused_at_load() {
     assert!(refusal(&spec(&fixtures, &sched(""))).contains("not expanded"));
 }
 
-const LEDGER: &str = r#"(:id "ledger" :kind DeliveryLedger :target "sinks" :context "lab-ctx" :target-namespace "lab"
-  :pod "sink-0" :container "app" :command ("verify" "--json") :planted-gap "7" :max-duplicates 1)"#;
+#[test]
+fn the_vendaval_scheduler_never_overlaps_a_fault_and_respects_max_concurrent() {
+    let faults: Vec<(String, vendaval::FaultSpec)> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|n| {
+            (
+                (*n).to_string(),
+                vendaval::FaultSpec::from_json(json!({"pod_pause": {"target": n}})).unwrap(),
+            )
+        })
+        .collect();
+    let input = schedule::ScheduleInput {
+        seed: 5,
+        duration: std::time::Duration::from_secs(1800),
+        interval: (
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(40),
+        ),
+        hold: (
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(300),
+        ),
+        faults,
+        max_concurrent: 2,
+    };
+    let events = VendavalScheduler.events(&input).unwrap();
+    assert_eq!(events, VendavalScheduler.events(&input).unwrap());
+    let mut active: Vec<String> = Vec::new();
+    let mut peak = 0;
+    for e in &events {
+        match e {
+            schedule::Event::Start { fault, .. } => {
+                assert!(!active.contains(fault), "{fault} started twice");
+                active.push(fault.clone());
+            }
+            schedule::Event::Stop { fault, .. } => active.retain(|a| a != fault),
+        }
+        peak = peak.max(active.len());
+    }
+    assert_eq!(peak, 2);
+    assert!(active.is_empty());
+    assert!(events.windows(2).all(|w| w[0].at_ms() <= w[1].at_ms()));
+    let names: std::collections::BTreeSet<&str> = events
+        .iter()
+        .map(|e| match e {
+            schedule::Event::Start { fault, .. } | schedule::Event::Stop { fault, .. } => {
+                fault.as_str()
+            }
+        })
+        .collect();
+    assert_eq!(names.len(), 4, "{names:?}");
+}
 
 #[test]
-fn the_ledger_checker_finds_missing_duplicates_unexpected_and_gaps() {
-    let acked: Vec<String> = (1..=10).map(|i| i.to_string()).collect();
-    let delivered: Vec<String> = ["1", "2", "2", "5", "6", "8", "9", "10", "99"]
+fn each_fixture_maps_to_a_vendaval_fault_named_by_the_fixture() {
+    let s = spec(&format!("{DELETE} {PARTITION} {FILL}"), "");
+    let kinds: Vec<(String, bool)> = s
+        .fixtures
         .iter()
-        .map(ToString::to_string)
+        .map(|f| {
+            let spec = schedule::fault_spec(&f.name, f).unwrap();
+            (spec.tag().to_string(), spec.duration_ms().is_some())
+        })
         .collect();
-    let r = SetChecker.check("s", &acked, &delivered);
-    assert_eq!(r.missing, ["3", "4", "7"]);
-    assert_eq!(r.duplicates, BTreeMap::from([("2".to_string(), 1)]));
-    assert_eq!(r.unexpected, ["99"]);
-    assert_eq!(r.gaps, [(3, 4), (7, 7)]);
+    assert_eq!(
+        kinds,
+        [
+            ("pod_kill".to_string(), false),
+            ("network_partition".to_string(), true),
+            ("disk_fill".to_string(), true)
+        ]
+    );
+    let a = schedule::fault_spec("kill", &s.fixtures[0]).unwrap();
+    let b = schedule::fault_spec("other", &s.fixtures[0]).unwrap();
+    assert_ne!(a, b);
+}
+
+const LEDGER: &str = r#"(:id "ledger" :kind DeliveryLedger :target "sinks" :context "lab-ctx" :target-namespace "lab"
+  :pod "sink-0" :container "app" :command ("verify" "--json") :planted-gap "1/0/7" :max-duplicates 1)"#;
+
+fn keys(v: &[u64]) -> Vec<String> {
+    v.iter().map(|n| format!("1/0/{n}")).collect()
+}
+
+fn ledger_out(acked: &[u64], sink: &[u64]) -> String {
+    json!({"acked": keys(acked), "sinks": {"store": keys(sink), "index": keys(sink)}}).to_string()
+}
+
+fn judged(acked: &[u64], sink: &[u64], max_dup: u64) -> ledger::Judged {
+    ledger::judge(
+        &ledger::read(&ledger_out(acked, sink)).unwrap(),
+        &VendavalChecker,
+        ledger::parse_gap("1/0/7").unwrap(),
+        max_dup,
+    )
+}
+
+#[test]
+fn the_vendaval_checker_finds_missing_duplicates_unexpected_and_gaps() {
+    let acked: Vec<u64> = (1..=10).collect();
+    let j = judged(&acked, &[1, 2, 2, 5, 6, 8, 9, 10, 99], 5);
+    let r = &j.reports[0];
+    assert_eq!((r.missing, r.duplicates, r.unexpected), (3, 1, 1));
+    assert_eq!(r.missing_keys.len(), 2);
+    assert!(
+        matches!(&j.verdict, Verdict::Falsified { findings, .. } if findings.iter().any(|f| f.as_str().contains("never delivered: 1/0/3-4"))),
+        "{:?}",
+        j.verdict
+    );
+    let typed = json!({"acked": [{"producer": 1, "incarnation": 0, "sequence": 7, "streamSeq": 70}],
+                       "sinks": {"s": [{"producer": 1, "incarnation": 0, "sequence": 8}]}});
+    let l = ledger::read(&typed.to_string()).unwrap();
+    assert_eq!(l.acked.len(), 1);
+    assert!(ledger::read(r#"{"acked": ["x"], "sinks": {"s": []}}"#).is_err());
+    assert!(ledger::parse_gap("1/0/3-9").is_ok());
+    assert!(ledger::parse_gap("planted-0").is_err());
 }
 
 #[test]
 fn delivery_ledger_holds_only_with_no_loss_and_a_seen_planted_gap() {
-    let out =
-        |a: &[u32], s: &[u32]| json!({"acked": a, "sinks": {"store": s, "index": s}}).to_string();
-    let acked: Vec<u32> = (1..=9).collect();
-    let mut ok_sink: Vec<u32> = acked.iter().copied().filter(|x| *x != 7).collect();
+    let acked: Vec<u64> = (1..=9).collect();
+    let mut ok_sink: Vec<u64> = acked.iter().copied().filter(|x| *x != 7).collect();
     ok_sink.push(3);
-    let held = ledger::judge(
-        &ledger::read(&out(&acked, &ok_sink), &SetChecker).unwrap(),
-        "7",
-        1,
-    );
+    let held = judged(&acked, &ok_sink, 1).verdict;
     assert!(matches!(held, Verdict::Held { .. }), "{held:?}");
-    let lossy: Vec<u32> = ok_sink.iter().copied().filter(|x| *x != 4).collect();
-    let v = ledger::judge(
-        &ledger::read(&out(&acked, &lossy), &SetChecker).unwrap(),
-        "7",
-        1,
-    );
+    let lossy: Vec<u64> = ok_sink.iter().copied().filter(|x| *x != 4).collect();
+    let v = judged(&acked, &lossy, 1).verdict;
     assert!(
-        matches!(&v, Verdict::Falsified { findings, .. } if findings.iter().any(|f| f.as_str().contains("never delivered: 4"))),
+        matches!(&v, Verdict::Falsified { findings, .. } if findings.iter().any(|f| f.as_str().contains("never delivered: 1/0/4"))),
         "{v:?}"
     );
-    let v = ledger::judge(
-        &ledger::read(&out(&acked, &ok_sink), &SetChecker).unwrap(),
-        "7",
-        0,
-    );
-    assert!(matches!(v, Verdict::Falsified { .. }));
-    let blind = ledger::judge(
-        &ledger::read(&out(&acked, &acked), &SetChecker).unwrap(),
-        "7",
-        1,
-    );
+    assert!(matches!(
+        judged(&acked, &ok_sink, 0).verdict,
+        Verdict::Falsified { .. }
+    ));
+    let blind = judged(&acked, &acked, 1).verdict;
     assert!(
         matches!(&blind, Verdict::Skipped { reason } if reason.contains("blind")),
         "{blind:?}"
     );
     let l = seeded();
-    *l.ledger_out.borrow_mut() = out(&acked, &ok_sink);
+    *l.ledger_out.borrow_mut() = ledger_out(&acked, &ok_sink);
     let s = spec_with("", r#"(:observe "ledger")"#, LEDGER);
     let (r, dir) = run_on(&l, &s, "ledger");
     certified(&r);
     assert!(dir.join("ledger-ledger.json").exists());
+}
+
+struct DeafChecker;
+
+impl LedgerChecker for DeafChecker {
+    fn check(
+        &self,
+        acks: &vendaval::ledger::AckLedger,
+        sink: &str,
+        _: vendaval::ledger::Deliveries,
+    ) -> vendaval::ledger::SinkReport {
+        let mut r = acks.check(sink, vendaval::ledger::Deliveries::new());
+        r.missing = 1;
+        r.missing_keys.retain(|k| k.first <= 7 && 7 <= k.last);
+        r
+    }
+}
+
+#[test]
+fn a_checker_that_cannot_say_no_fails_its_positive_control() {
+    let acked: Vec<u64> = (1..=9).collect();
+    let ok_sink: Vec<u64> = acked.iter().copied().filter(|x| *x != 7).collect();
+    let v = ledger::judge(
+        &ledger::read(&ledger_out(&acked, &ok_sink)).unwrap(),
+        &DeafChecker,
+        ledger::parse_gap("1/0/7").unwrap(),
+        0,
+    )
+    .verdict;
+    assert!(
+        matches!(&v, Verdict::Skipped { reason } if reason.contains("positive control")),
+        "{v:?}"
+    );
 }
 
 #[test]
@@ -1607,7 +1699,7 @@ fn delivery_ledger_without_a_positive_control_is_refused_at_load() {
     let s = spec_with(
         "",
         r#"(:observe "ledger")"#,
-        &LEDGER.replace(":planted-gap \"7\"", ""),
+        &LEDGER.replace(":planted-gap \"1/0/7\"", ""),
     );
     assert!(refusal(&s).contains(":planted-gap (the positive control"));
 }

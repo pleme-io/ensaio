@@ -609,6 +609,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "utsuroi-lifecycle",
+ "vendaval",
 ]
 
 [[package]]
@@ -2614,23 +2615,44 @@ dependencies = [
 ]
 
 [[package]]
-name = "tatara-lisp"
-version = "0.3.3"
+name = "tatara-closed-set"
+version = "0.3.64"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27a7c753fd91475ae3385fcac0840599eff0649166f6a832f50bb1c573660d5c"
+checksum = "ab5957a85fdf3bbabe58332b59b4d1eae91c6d8e12d6aebfcad85d044fb01fd7"
+dependencies = [
+ "tatara-closed-set-derive",
+]
+
+[[package]]
+name = "tatara-closed-set-derive"
+version = "0.3.64"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "553e05104250924bb943f4427051e4f52ca6eac63218a0e0a0c18651edd1c2d3"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "tatara-lisp"
+version = "0.3.64"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3c1ccb522ac57a35a9dbfdf3b7f2bca57391c807f95d4d4b2942d64bcecf18c"
 dependencies = [
  "blake3",
  "serde",
  "serde_json",
+ "tatara-closed-set",
  "tatara-lisp-derive",
  "thiserror",
 ]
 
 [[package]]
 name = "tatara-lisp-derive"
-version = "0.3.3"
+version = "0.3.64"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c928e303f68959965bec794883acfebb93cd3267e4641502d28454bf73440baa"
+checksum = "e41fe8cff169dbab6425e042c9a9293e0e2a828fe433be527eb7d1d72e113cfe"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2995,6 +3017,16 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "vendaval"
+version = "0.1.2"
+source = "git+https://github.com/pleme-io/vendaval?rev=8db74cf4ed32831b4b1fbe5e061bcad93071e25b#8db74cf4ed32831b4b1fbe5e061bcad93071e25b"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tatara-lisp",
+]
 
 [[package]]
 name = "version_check"

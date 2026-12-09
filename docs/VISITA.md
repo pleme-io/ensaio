@@ -510,13 +510,17 @@ Ready node of that pool by name, and force-stops the instance in its
 ```
 
 Expanded when the spec is prepared (validate, snapshot, diff, run) into
-ordinary `(:phase …)`, `(:place …)`, `(:wait "Nms")` and `(:undo …)` steps:
-a start every `:interval` (uniform between the two bounds), each fault held for
-`:hold` (default: the interval), never more than `:max-concurrent` at once and
-never one fault twice at once, everything undone by `:duration`. The same seed
-gives the same steps, and the expanded steps are what `plan.json` records, so
-validation, the tier guard and the reaper see ordinary steps. The generator is
-`schedule::SeededScheduler` behind the `FaultScheduler` trait.
+ordinary `(:phase …)`, `(:place …)`, `(:wait "Nms")` and `(:undo …)` steps.
+The timeline is pleme-io/vendaval's seeded generator (`ScheduleSpec::generate`,
+behind the `FaultScheduler` trait as `schedule::VendavalScheduler`): each
+fixture becomes one equally weighted vendaval `FaultSpec` of the matching class
+(`schedule::fault_spec`; its `target` is the fixture name), a start every
+`:interval` (between the two bounds), a held fault kept for `:hold` (default:
+the interval) and a transient one placed and undone at once, never more than
+`:max-concurrent` at once, everything lifted by `:duration`. A start of a
+fixture that is still placed is dropped, so no fixture is placed twice. The
+same seed gives the same steps, and the expanded steps are what `plan.json`
+records, so validation, the tier guard and the reaper see ordinary steps.
 
 ## Observations (operator-side kinds)
 
@@ -603,21 +607,26 @@ verdict's subjects in `report.json` and `summary.md`.
 ```lisp
 (:id "delivered" :kind DeliveryLedger :target "sinks" :target-namespace "lab"
  :selector "app=producer" :container "producer"            ; or :pod
- :command ("verify-ledger" "--json") :planted-gap "planted-0" :max-duplicates 10)
+ :command ("verify-ledger" "--json") :planted-gap "1/0/42" :max-duplicates 10)
 ```
 
 Runs the declared verifier (a read-only exec, like `ExecMetric`) and reads its
-JSON: `{"acked": [ids], "sinks": {"<sink>": [delivered ids]}}`. Per sink it
-computes missing, duplicates, unexpected and gaps (numeric ids folded into
-ranges) through the `LedgerChecker` trait (`ledger::SetChecker`). The positive
-control is required at load: `:planted-gap` names an acked id that was never
-delivered on purpose, and every sink must report it missing.
+JSON: `{"acked": [keys], "sinks": {"<sink>": [keys]}}`, a key being
+`"producer/incarnation/sequence"` or `{"producer", "incarnation", "sequence",
+"streamSeq"?}`. Per sink, pleme-io/vendaval's `AckLedger::check` (behind the
+`LedgerChecker` trait as `ledger::VendavalChecker`) computes missing,
+duplicates, unexpected and per-stream gaps. Two positive controls:
+`:planted-gap` (`producer/incarnation/sequence` or `…/first-last`, required
+and parsed at load) names acked records never delivered on purpose, which
+every sink must report missing; and vendaval's `positive_control` plants one
+more gap in each sink's deliveries and requires the checker to report exactly
+it.
 
 | what the verifier showed | verdict |
 |---|---|
 | every sink reports the planted gap, nothing else missing, duplicates within `:max-duplicates` (default 0) | Held |
 | an acked id other than the planted one missing from a sink, or too many duplicates | Falsified, naming the sink and the ids |
-| a sink that does not report the planted gap, a verifier that exits non-zero or prints no `acked`/`sinks` | Skipped, `unobserved (blind)` |
+| a sink that does not report the planted gap, a checker that fails its positive control, a verifier that exits non-zero or prints no `acked`/`sinks` | Skipped, `unobserved (blind)` |
 
 The per-sink report and the verdict are `ledger-<id>.json`.
 
@@ -675,12 +684,11 @@ The per-sink report and the verdict are `ledger-<id>.json`.
   shinryu-mcp's schema and UDFs, the pangea/lava dashboards, and one private
   runbook. No flake input and no workflow depends on it. See burst-forge's
   README.
-- **Owed: vendaval's fault schedule and delivery-ledger checker.** The
-  `(:schedule …)` generator (`schedule::FaultScheduler`, local
-  `SeededScheduler`) and the delivery-ledger checker (`ledger::LedgerChecker`,
-  local `SetChecker`) are traits so pleme-io/vendaval's pure seeded schedule
-  generator and per-sink ledger checker can replace the local ones once they
-  are released; until then the local implementations are the only copy.
+- **vendaval owns the fault schedule and the delivery ledger.** ensaio takes
+  pleme-io/vendaval by git rev (like `breathe-resize`): the `(:schedule …)`
+  timeline is its `ScheduleSpec::generate`, the ledger is its `AckLedger`
+  checker and `positive_control`. The `FaultScheduler` and `LedgerChecker`
+  traits stay as the seam; ensaio holds no second copy.
 - **Owed inside ensaio: one budgeted poll.** viveiro's `cycle.rs` (come-up,
   drain, teardown budgets over an injectable `Clock`) and visita (await run,
   stop run, resize convergence, rollout watch, exec record, restore settle — six

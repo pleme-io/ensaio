@@ -1612,7 +1612,8 @@ impl OperatorEnvironment<'_> {
                 ),
             });
         }
-        let reports = match ledger::read(&e.stdout, &ledger::SetChecker) {
+        let gap = ledger::parse_gap(&planted)?;
+        let read = match ledger::read(&e.stdout) {
             Ok(r) => r,
             Err(why) => {
                 return Ok(Verdict::Skipped {
@@ -1620,11 +1621,17 @@ impl OperatorEnvironment<'_> {
                 });
             }
         };
-        let verdict = ledger::judge(&reports, &planted, o.max_duplicates.unwrap_or(0));
+        let judged = ledger::judge(
+            &read,
+            &ledger::VendavalChecker,
+            gap,
+            o.max_duplicates.unwrap_or(0),
+        );
+        let verdict = judged.verdict;
         let _ = self.op.evidence().write(
             &format!("ledger-{}.json", a.id),
             serde_json::to_vec_pretty(
-                &json!({"pod": pod, "plantedGap": planted, "sinks": reports, "verdict": verdict}),
+                &json!({"pod": pod, "plantedGap": planted, "sinks": judged.reports, "verdict": verdict}),
             )
             .unwrap_or_default()
             .as_slice(),

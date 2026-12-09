@@ -1,177 +1,259 @@
-use std::collections::{BTreeMap, BTreeSet};
-
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
+use vendaval::ledger::{
+    AckLedger, Acks, ControlError, Deliveries, KeyRun, RecordKey, SeqRange, SinkReport, StreamId,
+    positive_control_with,
+};
 
 use crate::types::{Observation, Observations, Verdict};
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
-pub struct SinkReport {
-    pub sink: String,
-    pub acked: usize,
-    pub delivered: usize,
-    pub missing: Vec<String>,
-    pub duplicates: BTreeMap<String, u64>,
-    pub unexpected: Vec<String>,
-    pub gaps: Vec<(u64, u64)>,
-}
-
-impl SinkReport {
-    #[must_use]
-    pub fn duplicate_count(&self) -> u64 {
-        self.duplicates.values().sum()
-    }
-}
-
 pub trait LedgerChecker {
-    fn check(&self, sink: &str, acked: &[String], delivered: &[String]) -> SinkReport;
+    fn check(&self, acks: &AckLedger, sink: &str, deliveries: Deliveries) -> SinkReport;
 }
 
-pub struct SetChecker;
+pub struct VendavalChecker;
 
-impl LedgerChecker for SetChecker {
-    fn check(&self, sink: &str, acked: &[String], delivered: &[String]) -> SinkReport {
-        let want: BTreeSet<&String> = acked.iter().collect();
-        let mut seen: BTreeMap<&String, u64> = BTreeMap::new();
-        for d in delivered {
-            *seen.entry(d).or_default() += 1;
-        }
-        let missing: Vec<String> = want
-            .iter()
-            .filter(|a| !seen.contains_key(*a))
-            .map(|a| (*a).clone())
-            .collect();
-        let duplicates = seen
-            .iter()
-            .filter(|(_, n)| **n > 1)
-            .map(|(k, n)| ((*k).clone(), n - 1))
-            .collect();
-        let unexpected = seen
-            .keys()
-            .filter(|k| !want.contains(*k))
-            .map(|k| (*k).clone())
-            .collect();
-        SinkReport {
-            sink: sink.to_string(),
-            acked: want.len(),
-            delivered: delivered.len(),
-            gaps: gaps(&missing),
-            missing,
-            duplicates,
-            unexpected,
-        }
+impl LedgerChecker for VendavalChecker {
+    fn check(&self, acks: &AckLedger, sink: &str, deliveries: Deliveries) -> SinkReport {
+        acks.check(sink, deliveries)
     }
 }
 
-#[must_use]
-pub fn gaps(missing: &[String]) -> Vec<(u64, u64)> {
-    let mut n: Vec<u64> = missing.iter().filter_map(|m| m.parse().ok()).collect();
-    n.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::new();
-    for x in n {
-        match out.last_mut() {
-            Some((_, hi)) if *hi + 1 == x => *hi = x,
-            _ => out.push((x, x)),
-        }
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Key {
+    Text(String),
+    Typed {
+        producer: u64,
+        incarnation: u64,
+        sequence: u64,
+        #[serde(default, rename = "streamSeq")]
+        stream_seq: Option<u64>,
+    },
+}
+
+fn numbers(s: &str, n: usize) -> Option<Vec<u64>> {
+    let v: Vec<u64> = s
+        .split('/')
+        .map(|x| x.trim().parse().ok())
+        .collect::<Option<_>>()?;
+    (v.len() == n).then_some(v)
+}
+
+fn key(raw: &Value) -> Result<(RecordKey, Option<u64>), String> {
+    match Key::deserialize(raw).map_err(|e| format!("`{raw}` is not a record key: {e}"))? {
+        Key::Text(t) => numbers(&t, 3)
+            .map(|v| (RecordKey::new(v[0], v[1], v[2]), None))
+            .ok_or_else(|| format!("`{t}` is not producer/incarnation/sequence")),
+        Key::Typed {
+            producer,
+            incarnation,
+            sequence,
+            stream_seq,
+        } => Ok((RecordKey::new(producer, incarnation, sequence), stream_seq)),
     }
-    out
 }
 
-fn ids(v: &Value) -> Vec<String> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| match x {
-                    Value::String(s) => Some(s.clone()),
-                    Value::Number(n) => Some(n.to_string()),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+pub fn parse_gap(s: &str) -> Result<(StreamId, SeqRange), String> {
+    let bad = || {
+        format!(
+            ":planted-gap `{s}` is not producer/incarnation/sequence or producer/incarnation/first-last"
+        )
+    };
+    let (head, tail) = s.rsplit_once('/').ok_or_else(bad)?;
+    let stream = numbers(head, 2).ok_or_else(bad)?;
+    let (first, last) = match tail.split_once('-') {
+        Some((a, b)) => (
+            a.trim().parse().map_err(|_| bad())?,
+            b.trim().parse().map_err(|_| bad())?,
+        ),
+        None => {
+            let n = tail.trim().parse().map_err(|_| bad())?;
+            (n, n)
+        }
+    };
+    let range = SeqRange::new(first, last).ok_or_else(bad)?;
+    Ok((StreamId::new(stream[0], stream[1]), range))
 }
 
-pub fn read(out: &str, checker: &dyn LedgerChecker) -> Result<Vec<SinkReport>, String> {
+pub struct Ledger {
+    pub acks: AckLedger,
+    pub acked: Vec<RecordKey>,
+    pub sinks: Vec<(String, Vec<RecordKey>)>,
+}
+
+impl Ledger {
+    fn deliveries(keys: &[RecordKey]) -> Deliveries {
+        keys.iter().copied().collect()
+    }
+}
+
+pub fn read(out: &str) -> Result<Ledger, String> {
     let v: Value = serde_json::from_str(out.trim())
         .map_err(|e| format!("the verifier did not print JSON: {e}"))?;
-    let acked = v
+    let acked_raw = v
         .get("acked")
-        .filter(|a| a.is_array())
-        .map(ids)
+        .and_then(Value::as_array)
         .ok_or("the verifier's JSON has no `acked` list")?;
-    let sinks = v
+    let sinks_raw = v
         .get("sinks")
         .and_then(Value::as_object)
         .filter(|m| !m.is_empty())
-        .ok_or("the verifier's JSON has no `sinks` object (sink name -> delivered ids)")?;
-    Ok(sinks
-        .iter()
-        .map(|(name, delivered)| checker.check(name, &acked, &ids(delivered)))
-        .collect())
+        .ok_or("the verifier's JSON has no `sinks` object (sink name -> delivered keys)")?;
+    let mut acks = Acks::new();
+    let mut acked = Vec::new();
+    for raw in acked_raw {
+        let (k, seq) = key(raw)?;
+        acks.push(k, seq);
+        acked.push(k);
+    }
+    let mut sinks = Vec::new();
+    for (name, raw) in sinks_raw {
+        let keys = raw
+            .as_array()
+            .ok_or_else(|| format!("sink `{name}` is not a list of keys"))?
+            .iter()
+            .map(|k| key(k).map(|(k, _)| k))
+            .collect::<Result<Vec<_>, _>>()?;
+        sinks.push((name.clone(), keys));
+    }
+    Ok(Ledger {
+        acks: acks.seal(),
+        acked,
+        sinks,
+    })
 }
 
-fn head(v: &[String]) -> String {
-    let shown: Vec<&str> = v.iter().take(10).map(String::as_str).collect();
+fn within(r: &KeyRun, stream: StreamId, gap: SeqRange) -> bool {
+    r.stream() == stream && r.first >= gap.first && r.last <= gap.last
+}
+
+fn reports_gap(r: &SinkReport, stream: StreamId, gap: SeqRange) -> bool {
+    let covered: u64 = r
+        .missing_keys
+        .iter()
+        .filter(|k| k.stream() == stream)
+        .map(|k| {
+            let (lo, hi) = (k.first.max(gap.first), k.last.min(gap.last));
+            if lo <= hi { hi - lo + 1 } else { 0 }
+        })
+        .sum();
+    covered == gap.len()
+}
+
+fn runs(v: &[KeyRun]) -> String {
+    let shown: Vec<String> = v
+        .iter()
+        .take(10)
+        .map(|r| {
+            if r.first == r.last {
+                format!("{}/{}/{}", r.producer, r.incarnation, r.first)
+            } else {
+                format!("{}/{}/{}-{}", r.producer, r.incarnation, r.first, r.last)
+            }
+        })
+        .collect();
     if v.len() > shown.len() {
-        format!("{} … (+{})", shown.join(", "), v.len() - shown.len())
+        format!("{} … (+{} runs)", shown.join(", "), v.len() - shown.len())
     } else {
         shown.join(", ")
     }
 }
 
+pub struct Judged {
+    pub reports: Vec<SinkReport>,
+    pub verdict: Verdict,
+}
+
 #[must_use]
-pub fn judge(reports: &[SinkReport], planted: &str, max_duplicates: u64) -> Verdict {
-    let blind: Vec<&str> = reports
+pub fn judge(
+    l: &Ledger,
+    checker: &dyn LedgerChecker,
+    planted: (StreamId, SeqRange),
+    max_duplicates: u64,
+) -> Judged {
+    let (stream, gap) = planted;
+    let reports: Vec<SinkReport> = l
+        .sinks
         .iter()
-        .filter(|r| !r.missing.iter().any(|m| m == planted))
+        .map(|(name, keys)| checker.check(&l.acks, name, Ledger::deliveries(keys)))
+        .collect();
+    let blind = |reason: String| Judged {
+        reports: reports.clone(),
+        verdict: Verdict::Skipped {
+            reason: format!("unobserved (blind): {reason}"),
+        },
+    };
+    let not_seen: Vec<&str> = reports
+        .iter()
+        .filter(|r| !reports_gap(r, stream, gap))
         .map(|r| r.sink.as_str())
         .collect();
-    if reports.is_empty() || !blind.is_empty() {
-        return Verdict::Skipped {
-            reason: format!(
-                "unobserved (blind): the planted gap `{planted}` was not reported missing by {}; a verifier that misses a planted gap proves nothing by reporting zero",
-                if reports.is_empty() {
-                    "any sink".to_string()
-                } else {
-                    blind.join(", ")
-                }
-            ),
+    if !not_seen.is_empty() {
+        return blind(format!(
+            "the planted gap {}/{}/{}-{} was not reported missing by {}; a verifier that misses a planted gap proves nothing by reporting zero",
+            stream.producer,
+            stream.incarnation,
+            gap.first,
+            gap.last,
+            not_seen.join(", ")
+        ));
+    }
+    for (name, keys) in &l.sinks {
+        let Some(probe) = keys.iter().find(|k| {
+            l.acked.contains(k)
+                && !(k.stream() == stream && gap.first <= k.sequence && k.sequence <= gap.last)
+        }) else {
+            continue;
         };
+        if let Err(e @ ControlError::Mismatch { .. }) = positive_control_with(
+            |a, s, d| checker.check(a, s, d),
+            &l.acks,
+            name,
+            &Ledger::deliveries(keys),
+            probe.stream(),
+            SeqRange::single(probe.sequence),
+        ) {
+            return blind(format!(
+                "the checker failed its positive control on sink `{name}`: {e}"
+            ));
+        }
     }
     let mut subjects = Vec::new();
     let mut findings = Vec::new();
-    for r in reports {
-        let lost: Vec<String> = r
-            .missing
+    for r in &reports {
+        let lost: Vec<KeyRun> = r
+            .missing_keys
             .iter()
-            .filter(|m| *m != planted)
-            .cloned()
+            .filter(|k| !within(k, stream, gap))
+            .copied()
             .collect();
+        let lost_n = r.missing.saturating_sub(gap.len());
         subjects.push(Observation::new(format!(
-            "sink {}: acked {}, delivered {}, missing {} (planted gap `{planted}` seen), duplicates {}, unexpected {}, gaps {}",
+            "sink {}: delivered {} ({} distinct), missing {lost_n} besides the planted gap, duplicates {}, unexpected {}, gapped streams {}",
             r.sink,
-            r.acked.saturating_sub(1),
             r.delivered,
-            lost.len(),
-            r.duplicate_count(),
-            r.unexpected.len(),
+            r.distinct,
+            r.duplicates,
+            r.unexpected,
             r.gaps.len()
         )));
-        if !lost.is_empty() {
+        if lost_n > 0 {
             findings.push(Observation::new(format!(
-                "sink {}: {} acked record(s) never delivered: {}",
+                "sink {}: {lost_n} acked record(s) never delivered: {}",
                 r.sink,
-                lost.len(),
-                head(&lost)
+                runs(&lost)
             )));
         }
-        if r.duplicate_count() > max_duplicates {
+        if r.duplicates > max_duplicates {
             findings.push(Observation::new(format!(
                 "sink {}: {} duplicate deliveries, more than :max-duplicates {max_duplicates}",
-                r.sink,
-                r.duplicate_count()
+                r.sink, r.duplicates
             )));
         }
     }
-    Verdict::judge(Observations::scope(subjects), findings)
+    Judged {
+        verdict: Verdict::judge(Observations::scope(subjects), findings),
+        reports,
+    }
 }

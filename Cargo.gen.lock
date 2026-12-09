@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
-  "cargo_lock_sha256": "6915fa8c30407fb4a415253ed7b8ea30ae44c75a99891f015e72265e7c1b0aef",
+  "cargo_lock_sha256": "822ea4322b0b6f94b1181432effe4acda66e9878a1f79dc7d2b893f2ad7f7a83",
   "manifest_sha256": {
     "Cargo.toml": "58bd9e2f2e33df14812f09a9568333d6e374ec2fa38d21775fa5ca0b5acd8eb6",
-    "ensaio-lib/Cargo.toml": "471261f0cfc51b2c06d8675841f39d71d61f31afe888dcd3ee6e6257b9b22f79",
+    "ensaio-lib/Cargo.toml": "38cad25487c9276fad79f24f849b117860a66e0896054bc60a26913ebedf44cc",
     "ensaio-mcp/Cargo.toml": "aa6add0798a9f5f3ca3a367694c042111758403cad7069939efd79513a9f0146",
     "utsuroi-lifecycle/Cargo.toml": "cb9cd8ffa3ac360499d4a24276c45b0347305663c692303bda2f6f5c7513b053"
   },
@@ -1514,7 +1514,7 @@
           },
           {
             "name": "tatara_lisp",
-            "package_key": "tatara-lisp-0.3.3",
+            "package_key": "tatara-lisp-0.3.64",
             "kind": "normal",
             "features": [],
             "uses_default_features": true,
@@ -1571,6 +1571,16 @@
           {
             "name": "utsuroi_lifecycle",
             "package_key": "utsuroi-lifecycle-0.1.0",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "vendaval",
+            "package_key": "vendaval-0.1.2-8db74cf4ed32831b4b1fbe5e061bcad93071e25b",
             "kind": "normal",
             "features": [],
             "uses_default_features": true,
@@ -8786,7 +8796,61 @@
           "proc-macro"
         ]
       },
-      "tatara-lisp-0.3.3": {
+      "tatara-closed-set-0.3.64": {
+        "runtime_dependencies": [
+          {
+            "name": "tatara_closed_set_derive",
+            "package_key": "tatara-closed-set-derive-0.3.64",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "host"
+          }
+        ],
+        "build_dependencies": [],
+        "features": []
+      },
+      "tatara-closed-set-derive-0.3.64": {
+        "runtime_dependencies": [
+          {
+            "name": "proc_macro2",
+            "package_key": "proc-macro2-1.0.107",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "quote",
+            "package_key": "quote-1.0.47",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "syn",
+            "package_key": "syn-2.0.119",
+            "kind": "normal",
+            "features": [
+              "full"
+            ],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          }
+        ],
+        "build_dependencies": [],
+        "features": []
+      },
+      "tatara-lisp-0.3.64": {
         "runtime_dependencies": [
           {
             "name": "blake3",
@@ -8821,8 +8885,18 @@
             "tree": "target"
           },
           {
+            "name": "tatara_closed_set",
+            "package_key": "tatara-closed-set-0.3.64",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
             "name": "tatara_lisp_derive",
-            "package_key": "tatara-lisp-derive-0.3.3",
+            "package_key": "tatara-lisp-derive-0.3.64",
             "kind": "normal",
             "features": [],
             "uses_default_features": true,
@@ -8846,7 +8920,7 @@
           "default"
         ]
       },
-      "tatara-lisp-derive-0.3.3": {
+      "tatara-lisp-derive-0.3.64": {
         "runtime_dependencies": [
           {
             "name": "proc_macro2",
@@ -10236,6 +10310,46 @@
         ],
         "build_dependencies": [],
         "features": []
+      },
+      "vendaval-0.1.2-8db74cf4ed32831b4b1fbe5e061bcad93071e25b": {
+        "runtime_dependencies": [
+          {
+            "name": "serde",
+            "package_key": "serde-1.0.229",
+            "kind": "normal",
+            "features": [
+              "derive"
+            ],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "serde_json",
+            "package_key": "serde_json-1.0.150",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "tatara_lisp",
+            "package_key": "tatara-lisp-0.3.64",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          }
+        ],
+        "build_dependencies": [],
+        "features": [
+          "default"
+        ]
       },
       "version_check-0.9.5": {
         "runtime_dependencies": [],
@@ -13912,10 +14026,17 @@
     "synstructure-0.14.0": {
       "edition": "2018"
     },
-    "tatara-lisp-0.3.3": {
+    "tatara-closed-set-0.3.64": {
       "edition": "2021"
     },
-    "tatara-lisp-derive-0.3.3": {
+    "tatara-closed-set-derive-0.3.64": {
+      "edition": "2021",
+      "proc_macro": true
+    },
+    "tatara-lisp-0.3.64": {
+      "edition": "2021"
+    },
+    "tatara-lisp-derive-0.3.64": {
       "edition": "2021",
       "proc_macro": true
     },
@@ -14043,6 +14164,15 @@
         "path": "src/lib.rs"
       }
     },
+    "vendaval-0.1.2-8db74cf4ed32831b4b1fbe5e061bcad93071e25b": {
+      "edition": "2024",
+      "binaries": [
+        {
+          "name": "vendaval",
+          "path": "src/bin/vendaval.rs"
+        }
+      ]
+    },
     "version_check-0.9.5": {
       "edition": "2015"
     },
@@ -14102,7 +14232,8 @@
   },
   "git_nar_sha256": {
     "breathe-control-0.1.58-a6fa645765c96f27836abaadb9a0231435c51c94": "sha256-bfm0mDOHBxAS68lIPWdcZ63EJCykaazDQe1Hoaj6o/s=",
-    "breathe-resize-0.1.58-a6fa645765c96f27836abaadb9a0231435c51c94": "sha256-bfm0mDOHBxAS68lIPWdcZ63EJCykaazDQe1Hoaj6o/s="
+    "breathe-resize-0.1.58-a6fa645765c96f27836abaadb9a0231435c51c94": "sha256-bfm0mDOHBxAS68lIPWdcZ63EJCykaazDQe1Hoaj6o/s=",
+    "vendaval-0.1.2-8db74cf4ed32831b4b1fbe5e061bcad93071e25b": "sha256-Aiekw/2A2zDglkw63DJ1zkekd7Q1lWsiV6x5nk30BDk="
   },
   "flake_metadata": {}
 }

@@ -190,7 +190,7 @@ pub fn prepare(
         }
         spec.fill_target_context(&entry.context);
     }
-    spec.expand_schedules(&super::schedule::SeededScheduler)?;
+    spec.expand_schedules(&super::schedule::VendavalScheduler)?;
     spec.validate(&allowed)?;
     let mut no_aws = Vec::new();
     for f in &spec.fixtures {

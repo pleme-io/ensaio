@@ -1118,6 +1118,13 @@ impl VisitaSpec {
             if a.kind == AssertionKind::WorkflowJobs {
                 self.validate_workflow_jobs(a, &mut errs);
             }
+            if a.kind == AssertionKind::DeliveryLedger
+                && let Some(g) = &a.operator.planted_gap
+                && !g.is_empty()
+                && let Err(e) = super::ledger::parse_gap(g)
+            {
+                errs.push(format!("assertion `{}`: {e}", a.id));
+            }
         }
         let mut placed = BTreeSet::new();
         for s in &self.steps {
