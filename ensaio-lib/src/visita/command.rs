@@ -61,6 +61,8 @@ pub enum Verb {
         context: String,
         namespace: String,
         pod: String,
+        grace_period: Option<u32>,
+        force: bool,
     },
     /// `kubectl get events --field-selector reason=<reason> -o json`.
     Events {
@@ -143,6 +145,132 @@ pub enum Verb {
         git_ref: String,
         inputs: Vec<(String, String)>,
     },
+    HelmTemplate {
+        release: String,
+        chart: String,
+        version: Option<String>,
+        repo: Option<String>,
+        namespace: String,
+        values_file: String,
+    },
+    Aws {
+        profile: Option<String>,
+        region: Option<String>,
+        call: AwsCall,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AwsCall {
+    FisGetTemplate {
+        id: String,
+    },
+    FisCreateTemplate {
+        input_json: String,
+    },
+    FisDeleteTemplate {
+        id: String,
+    },
+    FisStartExperiment {
+        template_id: String,
+        client_token: String,
+        tags: Vec<(String, String)>,
+    },
+    FisGetExperiment {
+        id: String,
+    },
+    FisStopExperiment {
+        id: String,
+    },
+    Ec2DescribeInstances {
+        ids: Vec<String>,
+    },
+    Ec2StopInstances {
+        ids: Vec<String>,
+        force: bool,
+    },
+}
+
+impl AwsCall {
+    #[must_use]
+    pub fn args(&self) -> Vec<String> {
+        let s = |x: &str| x.to_string();
+        match self {
+            Self::FisGetTemplate { id } => {
+                vec![
+                    s("fis"),
+                    s("get-experiment-template"),
+                    s("--id"),
+                    id.clone(),
+                ]
+            }
+            Self::FisCreateTemplate { input_json } => vec![
+                s("fis"),
+                s("create-experiment-template"),
+                s("--cli-input-json"),
+                input_json.clone(),
+            ],
+            Self::FisDeleteTemplate { id } => vec![
+                s("fis"),
+                s("delete-experiment-template"),
+                s("--id"),
+                id.clone(),
+            ],
+            Self::FisStartExperiment {
+                template_id,
+                client_token,
+                tags,
+            } => {
+                let mut v = vec![
+                    s("fis"),
+                    s("start-experiment"),
+                    s("--experiment-template-id"),
+                    template_id.clone(),
+                    s("--client-token"),
+                    client_token.clone(),
+                ];
+                if !tags.is_empty() {
+                    v.push(s("--tags"));
+                    v.push(
+                        tags.iter()
+                            .map(|(k, val)| format!("{k}={val}"))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    );
+                }
+                v
+            }
+            Self::FisGetExperiment { id } => {
+                vec![s("fis"), s("get-experiment"), s("--id"), id.clone()]
+            }
+            Self::FisStopExperiment { id } => {
+                vec![s("fis"), s("stop-experiment"), s("--id"), id.clone()]
+            }
+            Self::Ec2DescribeInstances { ids } => {
+                let mut v = vec![s("ec2"), s("describe-instances"), s("--instance-ids")];
+                v.extend(ids.iter().cloned());
+                v
+            }
+            Self::Ec2StopInstances { ids, force } => {
+                let mut v = vec![s("ec2"), s("stop-instances"), s("--instance-ids")];
+                v.extend(ids.iter().cloned());
+                if *force {
+                    v.push(s("--force"));
+                }
+                v
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn mutates(&self) -> bool {
+        !matches!(
+            self,
+            Self::FisGetTemplate { .. }
+                | Self::FisGetExperiment { .. }
+                | Self::Ec2DescribeInstances { .. }
+        )
+    }
 }
 
 /// How far back a log read reaches.
@@ -248,17 +376,73 @@ impl Verb {
                 context,
                 namespace,
                 pod,
-            } => kube(
-                context,
-                vec![
+                grace_period,
+                force,
+            } => {
+                let mut rest = vec![
                     "-n".into(),
                     namespace.clone(),
                     "delete".into(),
                     "pod".into(),
                     pod.clone(),
                     "--wait=false".into(),
-                ],
-            ),
+                ];
+                if let Some(g) = grace_period {
+                    rest.push(format!("--grace-period={g}"));
+                }
+                if *force {
+                    rest.push("--force".into());
+                }
+                kube(context, rest)
+            }
+            Self::HelmTemplate {
+                release,
+                chart,
+                version,
+                repo,
+                namespace,
+                values_file,
+            } => {
+                let mut v = vec![
+                    "helm".into(),
+                    "template".into(),
+                    release.clone(),
+                    chart.clone(),
+                    "--namespace".into(),
+                    namespace.clone(),
+                    "--include-crds".into(),
+                    "-f".into(),
+                    values_file.clone(),
+                ];
+                if let Some(ver) = version {
+                    v.push("--version".into());
+                    v.push(ver.clone());
+                }
+                if let Some(r) = repo {
+                    v.push("--repo".into());
+                    v.push(r.clone());
+                }
+                v
+            }
+            Self::Aws {
+                profile,
+                region,
+                call,
+            } => {
+                let mut v = vec!["aws".to_string()];
+                if let Some(p) = profile {
+                    v.push("--profile".into());
+                    v.push(p.clone());
+                }
+                if let Some(r) = region {
+                    v.push("--region".into());
+                    v.push(r.clone());
+                }
+                v.push("--output".into());
+                v.push("json".into());
+                v.extend(call.args());
+                v
+            }
             Self::Events {
                 context,
                 namespace,
@@ -463,7 +647,9 @@ impl Verb {
             | Self::Logs { .. }
             | Self::RunView { .. }
             | Self::GhApi { .. }
-            | Self::ExecRead { .. } => false,
+            | Self::ExecRead { .. }
+            | Self::HelmTemplate { .. } => false,
+            Self::Aws { call, .. } => call.mutates(),
             Self::Annotate { .. }
             | Self::MergePatch { .. }
             | Self::Exec { .. }
@@ -498,7 +684,9 @@ impl Verb {
             Self::WorkflowRun { .. }
             | Self::RunView { .. }
             | Self::RunCancel { .. }
-            | Self::GhApi { .. } => None,
+            | Self::GhApi { .. }
+            | Self::HelmTemplate { .. }
+            | Self::Aws { .. } => None,
         }
     }
 }

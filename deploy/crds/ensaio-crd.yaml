@@ -173,6 +173,7 @@ spec:
                       - ExecMetric
                       - ObjectFields
                       - WorkflowJobs
+                      - DeliveryLedger
                       - StepsCompleted
                       - GuardHeld
                       - NaturalStateRestored
@@ -214,6 +215,11 @@ spec:
                       format: double
                       nullable: true
                       type: number
+                    maxDuplicates:
+                      format: uint64
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
                     maxSurge:
                       format: int64
                       nullable: true
@@ -259,6 +265,9 @@ spec:
                         type: string
                       nullable: true
                       type: array
+                    plantedGap:
+                      nullable: true
+                      type: string
                     pod:
                       description: '`ExecMetric`: the pod the command runs in.'
                       nullable: true
@@ -524,6 +533,7 @@ spec:
                       - ExecMetric
                       - ObjectFields
                       - WorkflowJobs
+                      - DeliveryLedger
                       - StepsCompleted
                       - GuardHeld
                       - NaturalStateRestored

@@ -30,6 +30,10 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use tatara_lisp::DeriveTataraDomain;
 
+use super::faults::{
+    ChaosScope, CpuStress, Direction, FisTemplate, IoFault, Label, MemoryStress, NetworkFault,
+    NodeClassRef, Pick, PodChaosAction, Probe, Requirement, Schedule, Sig, Toleration, WarmUp,
+};
 use crate::fixture::{Cleanup, Effect, Fixture, placement_order};
 use crate::types::{AssertionKind, AssertionSpec};
 
@@ -144,7 +148,20 @@ impl Action {
             | Self::Fence { .. }
             | Self::CarveNode { .. }
             | Self::ArgocdPause { .. }
-            | Self::DeleteRunnerPod { .. } => false,
+            | Self::DeleteRunnerPod { .. }
+            | Self::CarveNodepool { .. }
+            | Self::ChaosEngine { .. }
+            | Self::PodChaos { .. }
+            | Self::NetworkChaos { .. }
+            | Self::IoChaos { .. }
+            | Self::TimeChaos { .. }
+            | Self::StressChaos { .. }
+            | Self::DeletePod { .. }
+            | Self::Partition { .. }
+            | Self::FillDisk { .. }
+            | Self::Signal { .. }
+            | Self::AwsFis { .. }
+            | Self::Ec2ForceStop { .. } => false,
         }
     }
 }
@@ -185,6 +202,7 @@ pub enum Step {
     Undo(String),
     /// A phase boundary: a label in the evidence and the report.
     Phase(String),
+    Schedule(Schedule),
 }
 
 /// What a fixture does, typed. The argv is derived from this; nobody writes it.
@@ -331,6 +349,8 @@ pub enum Action {
         #[serde(default)]
         limit_default_request: Vec<Quantity>,
         #[serde(default)]
+        annotations: Vec<Label>,
+        #[serde(default)]
         timeout: Option<String>,
     },
     Fence {
@@ -422,6 +442,206 @@ pub enum Action {
         #[serde(default)]
         undo_argv: Option<Vec<String>>,
     },
+    CarveNodepool {
+        #[serde(default)]
+        context: String,
+        name: String,
+        node_class: NodeClassRef,
+        taint_key: String,
+        #[serde(default)]
+        taint_value: Option<String>,
+        label_key: String,
+        label_value: String,
+        #[serde(default)]
+        arch: Vec<String>,
+        #[serde(default)]
+        capacity_types: Vec<String>,
+        #[serde(default)]
+        instance_categories: Vec<String>,
+        #[serde(default)]
+        instance_sizes: Vec<String>,
+        #[serde(default)]
+        requirements: Vec<Requirement>,
+        cpu_limit: String,
+        memory_limit: String,
+        #[serde(default)]
+        ttl: Option<String>,
+        #[serde(default)]
+        warm_up: Option<WarmUp>,
+        #[serde(default)]
+        timeout: Option<String>,
+    },
+    ChaosEngine {
+        #[serde(default)]
+        context: String,
+        namespace: String,
+        #[serde(default)]
+        chart: Option<String>,
+        #[serde(default)]
+        repo: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        manifest: Option<String>,
+        #[serde(default)]
+        release: Option<String>,
+        node_selector: Vec<Label>,
+        tolerations: Vec<Toleration>,
+        #[serde(default)]
+        runtime: Option<String>,
+        socket_path: String,
+        #[serde(default)]
+        dns_server: bool,
+        #[serde(default)]
+        timeout: Option<String>,
+    },
+    PodChaos {
+        #[serde(default)]
+        context: String,
+        scope: ChaosScope,
+        action: PodChaosAction,
+        #[serde(default)]
+        container_names: Vec<String>,
+        #[serde(default)]
+        duration: Option<String>,
+        #[serde(default)]
+        timeout: Option<String>,
+    },
+    NetworkChaos {
+        #[serde(default)]
+        context: String,
+        scope: ChaosScope,
+        fault: NetworkFault,
+        #[serde(default)]
+        duration: Option<String>,
+        #[serde(default)]
+        timeout: Option<String>,
+    },
+    IoChaos {
+        #[serde(default)]
+        context: String,
+        scope: ChaosScope,
+        volume_path: String,
+        #[serde(default)]
+        path: Option<String>,
+        fault: IoFault,
+        #[serde(default)]
+        methods: Vec<String>,
+        #[serde(default)]
+        percent: Option<u32>,
+        #[serde(default)]
+        container_names: Vec<String>,
+        #[serde(default)]
+        duration: Option<String>,
+        #[serde(default)]
+        timeout: Option<String>,
+    },
+    TimeChaos {
+        #[serde(default)]
+        context: String,
+        scope: ChaosScope,
+        time_offset: String,
+        #[serde(default)]
+        clock_ids: Vec<String>,
+        #[serde(default)]
+        container_names: Vec<String>,
+        #[serde(default)]
+        duration: Option<String>,
+        #[serde(default)]
+        timeout: Option<String>,
+    },
+    StressChaos {
+        #[serde(default)]
+        context: String,
+        scope: ChaosScope,
+        #[serde(default)]
+        cpu: Option<CpuStress>,
+        #[serde(default)]
+        memory: Option<MemoryStress>,
+        #[serde(default)]
+        container_names: Vec<String>,
+        #[serde(default)]
+        duration: Option<String>,
+        #[serde(default)]
+        timeout: Option<String>,
+    },
+    DeletePod {
+        #[serde(default)]
+        context: String,
+        namespace: String,
+        selector: String,
+        pick: Pick,
+        #[serde(default)]
+        seed: Option<u64>,
+        #[serde(default)]
+        grace_period: Option<u32>,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        timeout: Option<String>,
+    },
+    Partition {
+        #[serde(default)]
+        context: String,
+        namespace: String,
+        selector: String,
+        #[serde(default)]
+        peer_namespace: Option<String>,
+        peer_selector: String,
+        direction: Direction,
+        #[serde(default)]
+        deny_dns: bool,
+        probe: Probe,
+        #[serde(default)]
+        timeout: Option<String>,
+    },
+    FillDisk {
+        #[serde(default)]
+        context: String,
+        namespace: String,
+        #[serde(default)]
+        pod: Option<String>,
+        #[serde(default)]
+        selector: Option<String>,
+        container: String,
+        path: String,
+        leave_free: String,
+        #[serde(default)]
+        file: Option<String>,
+    },
+    Signal {
+        #[serde(default)]
+        context: String,
+        namespace: String,
+        #[serde(default)]
+        pod: Option<String>,
+        #[serde(default)]
+        selector: Option<String>,
+        container: String,
+        process: String,
+        signal: Sig,
+        #[serde(default)]
+        shares_process_namespace: bool,
+    },
+    AwsFis {
+        #[serde(default)]
+        context: String,
+        #[serde(default)]
+        template_id: Option<String>,
+        #[serde(default)]
+        template: Option<FisTemplate>,
+        #[serde(default)]
+        role_arn: Option<String>,
+        #[serde(default)]
+        timeout: Option<String>,
+    },
+    Ec2ForceStop {
+        #[serde(default)]
+        context: String,
+        nodepool: String,
+        #[serde(default)]
+        timeout: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -505,7 +725,20 @@ impl Action {
             | Self::Fence { .. }
             | Self::CarveNode { .. }
             | Self::ArgocdPause { .. }
-            | Self::DeleteRunnerPod { .. } => None,
+            | Self::DeleteRunnerPod { .. }
+            | Self::CarveNodepool { .. }
+            | Self::ChaosEngine { .. }
+            | Self::PodChaos { .. }
+            | Self::NetworkChaos { .. }
+            | Self::IoChaos { .. }
+            | Self::TimeChaos { .. }
+            | Self::StressChaos { .. }
+            | Self::DeletePod { .. }
+            | Self::Partition { .. }
+            | Self::FillDisk { .. }
+            | Self::Signal { .. }
+            | Self::AwsFis { .. }
+            | Self::Ec2ForceStop { .. } => None,
         }
     }
 
@@ -524,7 +757,20 @@ impl Action {
             | Self::Fence { context, .. }
             | Self::CarveNode { context, .. }
             | Self::ArgocdPause { context, .. }
-            | Self::DeleteRunnerPod { context, .. } => vec![context],
+            | Self::DeleteRunnerPod { context, .. }
+            | Self::CarveNodepool { context, .. }
+            | Self::ChaosEngine { context, .. }
+            | Self::PodChaos { context, .. }
+            | Self::NetworkChaos { context, .. }
+            | Self::IoChaos { context, .. }
+            | Self::TimeChaos { context, .. }
+            | Self::StressChaos { context, .. }
+            | Self::DeletePod { context, .. }
+            | Self::Partition { context, .. }
+            | Self::FillDisk { context, .. }
+            | Self::Signal { context, .. }
+            | Self::AwsFis { context, .. }
+            | Self::Ec2ForceStop { context, .. } => vec![context],
             Self::DispatchWorkflow { .. } => vec![],
         }
     }
@@ -543,7 +789,20 @@ impl Action {
             | Self::Fence { context, .. }
             | Self::CarveNode { context, .. }
             | Self::ArgocdPause { context, .. }
-            | Self::DeleteRunnerPod { context, .. } => {
+            | Self::DeleteRunnerPod { context, .. }
+            | Self::CarveNodepool { context, .. }
+            | Self::ChaosEngine { context, .. }
+            | Self::PodChaos { context, .. }
+            | Self::NetworkChaos { context, .. }
+            | Self::IoChaos { context, .. }
+            | Self::TimeChaos { context, .. }
+            | Self::StressChaos { context, .. }
+            | Self::DeletePod { context, .. }
+            | Self::Partition { context, .. }
+            | Self::FillDisk { context, .. }
+            | Self::Signal { context, .. }
+            | Self::AwsFis { context, .. }
+            | Self::Ec2ForceStop { context, .. } => {
                 if context.is_empty() {
                     *context = ctx.to_string();
                 }
@@ -564,7 +823,32 @@ impl Action {
             | Self::Exec { namespace, .. }
             | Self::Fence { namespace, .. }
             | Self::ArgocdPause { namespace, .. }
-            | Self::DeleteRunnerPod { namespace, .. } => vec![format!("ns/{namespace}")],
+            | Self::DeleteRunnerPod { namespace, .. }
+            | Self::DeletePod { namespace, .. }
+            | Self::FillDisk { namespace, .. }
+            | Self::Signal { namespace, .. } => vec![format!("ns/{namespace}")],
+            Self::PodChaos { scope, .. }
+            | Self::NetworkChaos { scope, .. }
+            | Self::IoChaos { scope, .. }
+            | Self::TimeChaos { scope, .. }
+            | Self::StressChaos { scope, .. } => vec![format!("ns/{}", scope.namespace)],
+            Self::Partition {
+                namespace,
+                peer_namespace,
+                ..
+            } => {
+                let mut v = vec![format!("ns/{namespace}")];
+                if let Some(p) = peer_namespace.as_ref().filter(|p| *p != namespace) {
+                    v.push(format!("ns/{p}"));
+                }
+                v
+            }
+            Self::CarveNodepool { name, .. } => vec![format!("nodepool/{name}")],
+            Self::ChaosEngine { namespace, .. } => {
+                vec![format!("ns/{namespace}"), "crd/chaos-mesh.org".into()]
+            }
+            Self::AwsFis { .. } => vec!["aws/fis".into()],
+            Self::Ec2ForceStop { nodepool, .. } => vec![format!("ec2/{nodepool}")],
             Self::RabbitmqCloseConnections {
                 broker_namespace,
                 app_namespace,
@@ -584,7 +868,7 @@ impl Action {
 
 /// Kinds a visita can run: each reads through the target's API from the
 /// operator's machine. Every other kind creates a probe Job in the target.
-pub const OPERATOR_KINDS: [AssertionKind; 7] = [
+pub const OPERATOR_KINDS: [AssertionKind; 8] = [
     AssertionKind::RolloutSurgeBound,
     AssertionKind::LogWindow,
     AssertionKind::MetricInRange,
@@ -592,6 +876,7 @@ pub const OPERATOR_KINDS: [AssertionKind; 7] = [
     AssertionKind::ExecMetric,
     AssertionKind::ObjectFields,
     AssertionKind::WorkflowJobs,
+    AssertionKind::DeliveryLedger,
 ];
 
 impl VisitaSpec {
@@ -601,7 +886,12 @@ impl VisitaSpec {
     #[must_use]
     pub fn relative_to(mut self, dir: &std::path::Path) -> Self {
         let resolve = |a: &mut Option<Action>| {
-            if let Some(Action::ApplyManifest { file: Some(f), .. }) = a
+            if let Some(
+                Action::ApplyManifest { file: Some(f), .. }
+                | Action::ChaosEngine {
+                    manifest: Some(f), ..
+                },
+            ) = a
                 && std::path::Path::new(f.as_str()).is_relative()
             {
                 *f = dir.join(&*f).display().to_string();
@@ -719,6 +1009,9 @@ impl VisitaSpec {
         }
         for f in &self.fixtures {
             self.validate_fixture(f, &mut errs);
+            if let Some(a) = &f.action {
+                self.validate_fault(f, a, &mut errs);
+            }
             if let Some(Action::DeleteRunnerPod {
                 namespace,
                 run_of,
@@ -792,6 +1085,18 @@ impl VisitaSpec {
                     (":run-of", o.run_of.is_some()),
                     (":jobs", o.jobs.as_ref().is_some_and(|j| !j.is_empty())),
                 ],
+                AssertionKind::DeliveryLedger => &[
+                    (":container", o.container.is_some()),
+                    (":pod or :selector", o.pod.is_some() != o.selector.is_some()),
+                    (
+                        ":command",
+                        a.command.as_ref().is_some_and(|c| !c.is_empty()),
+                    ),
+                    (
+                        ":planted-gap (the positive control: an acked id the verifier must report missing)",
+                        o.planted_gap.as_ref().is_some_and(|p| !p.is_empty()),
+                    ),
+                ],
                 _ => &[],
             };
             let mut missing: Vec<&str> =
@@ -843,6 +1148,9 @@ impl VisitaSpec {
                     }
                 }
                 Step::Phase(_) => {}
+                Step::Schedule(_) => errs.push(
+                    "a :schedule step is not expanded; load the spec through `prepare`, which expands it".into(),
+                ),
             }
         }
         for b in &self.branch_contains {
@@ -1199,10 +1507,26 @@ fn validate_own_inverse(f: &Fixture, action: &Action, errs: &mut Vec<String>) {
             | Action::Fence { .. }
             | Action::CarveNode { .. }
             | Action::ArgocdPause { .. }
+            | Action::CarveNodepool { .. }
+            | Action::ChaosEngine { .. }
+            | Action::PodChaos { .. }
+            | Action::NetworkChaos { .. }
+            | Action::IoChaos { .. }
+            | Action::TimeChaos { .. }
+            | Action::StressChaos { .. }
+            | Action::Partition { .. }
+            | Action::FillDisk { .. }
+            | Action::AwsFis { .. }
+    ) || matches!(
+        action,
+        Action::Signal {
+            signal: Sig::Stop,
+            ..
+        }
     );
     if matches!(f.cleanup, Cleanup::OwnInverse) && !carries_own {
         errs.push(format!(
-            "fixture `{}`: own-inverse applies only to an action that carries its own undo (apply-manifest, an exec with :undo-argv, carve-namespace, fence, carve-node, argocd-pause)",
+            "fixture `{}`: own-inverse applies only to an action that carries its own undo (apply-manifest, an exec with :undo-argv, a carve, a chaos fixture, partition, fill-disk, signal STOP, aws-fis)",
             f.name
         ));
     }

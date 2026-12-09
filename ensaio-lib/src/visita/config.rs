@@ -23,6 +23,19 @@ pub enum FixtureClass {
     CarveNode,
     ArgocdPause,
     DeleteRunnerPod,
+    CarveNodepool,
+    ChaosEngine,
+    PodChaos,
+    NetworkChaos,
+    IoChaos,
+    TimeChaos,
+    StressChaos,
+    DeletePod,
+    Partition,
+    FillDisk,
+    Signal,
+    AwsFis,
+    Ec2ForceStop,
 }
 
 impl FixtureClass {
@@ -41,6 +54,19 @@ impl FixtureClass {
         Self::CarveNode,
         Self::ArgocdPause,
         Self::DeleteRunnerPod,
+        Self::CarveNodepool,
+        Self::ChaosEngine,
+        Self::PodChaos,
+        Self::NetworkChaos,
+        Self::IoChaos,
+        Self::TimeChaos,
+        Self::StressChaos,
+        Self::DeletePod,
+        Self::Partition,
+        Self::FillDisk,
+        Self::Signal,
+        Self::AwsFis,
+        Self::Ec2ForceStop,
     ];
 
     #[must_use]
@@ -60,6 +86,19 @@ impl FixtureClass {
             Action::CarveNode { .. } => Self::CarveNode,
             Action::ArgocdPause { .. } => Self::ArgocdPause,
             Action::DeleteRunnerPod { .. } => Self::DeleteRunnerPod,
+            Action::CarveNodepool { .. } => Self::CarveNodepool,
+            Action::ChaosEngine { .. } => Self::ChaosEngine,
+            Action::PodChaos { .. } => Self::PodChaos,
+            Action::NetworkChaos { .. } => Self::NetworkChaos,
+            Action::IoChaos { .. } => Self::IoChaos,
+            Action::TimeChaos { .. } => Self::TimeChaos,
+            Action::StressChaos { .. } => Self::StressChaos,
+            Action::DeletePod { .. } => Self::DeletePod,
+            Action::Partition { .. } => Self::Partition,
+            Action::FillDisk { .. } => Self::FillDisk,
+            Action::Signal { .. } => Self::Signal,
+            Action::AwsFis { .. } => Self::AwsFis,
+            Action::Ec2ForceStop { .. } => Self::Ec2ForceStop,
         }
     }
 
@@ -98,6 +137,17 @@ pub struct Target {
     pub namespace: Option<String>,
     #[serde(default)]
     pub carve: Carve,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws: Option<AwsAccess>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AwsAccess {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -240,6 +290,14 @@ impl VisitaConfig {
             .iter()
             .find(|(_, t)| t.context == context)
             .map(|(n, t)| (n.as_str(), t))
+    }
+
+    #[must_use]
+    pub fn aws_access(&self) -> BTreeMap<String, AwsAccess> {
+        self.targets
+            .values()
+            .filter_map(|t| t.aws.clone().map(|a| (t.context.clone(), a)))
+            .collect()
     }
 
     #[must_use]

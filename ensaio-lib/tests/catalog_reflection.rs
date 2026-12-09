@@ -42,6 +42,7 @@ fn exhaustive_over_every_current_variant(k: AssertionKind) {
         | AssertionKind::ExecMetric
         | AssertionKind::ObjectFields
         | AssertionKind::WorkflowJobs
+        | AssertionKind::DeliveryLedger
         | AssertionKind::StepsCompleted
         | AssertionKind::GuardHeld
         | AssertionKind::NaturalStateRestored => {}
@@ -62,7 +63,7 @@ fn all_has_no_duplicates_and_the_canary_count_is_current() {
     // the drift. Bump it in the SAME change that adds a variant.
     assert_eq!(
         AssertionKind::ALL.len(),
-        19,
+        20,
         "AssertionKind::ALL count drifted from the enum — update both"
     );
 
@@ -104,6 +105,7 @@ fn every_kind_is_named_in_the_doc_catalog_table() {
             "ExecMetric",
             "ObjectFields",
             "WorkflowJobs",
+            "DeliveryLedger",
             "StepsCompleted",
             "GuardHeld",
             "NaturalStateRestored"

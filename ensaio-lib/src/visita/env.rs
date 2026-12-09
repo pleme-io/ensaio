@@ -24,6 +24,8 @@ use crate::interp::EnsaioEnvironment;
 use crate::nervous::PhaseEvent;
 use crate::types::{AssertionKind, AssertionSpec, Presence, SystemSpec, Verdict, WiringSpec};
 
+mod faults;
+
 /// A pipeline run this trial dispatched, tracked until it is stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dispatched {
@@ -205,6 +207,12 @@ pub struct OperatorEnvironment<'a> {
     lease_request: Option<LeaseRequest>,
     lease: RefCell<Option<(LeaseRef, Instant)>>,
     plan: RefCell<Option<(std::path::PathBuf, RunPlan)>>,
+    aws: BTreeMap<String, super::config::AwsAccess>,
+    pools: RefCell<BTreeMap<String, faults::PoolCarved>>,
+    engines: RefCell<BTreeMap<String, faults::EngineInstalled>>,
+    fills: RefCell<BTreeMap<String, faults::FillRan>>,
+    signals: RefCell<BTreeMap<String, faults::SignalSent>>,
+    fis: RefCell<BTreeMap<String, faults::FisRan>>,
 }
 
 impl<'a> OperatorEnvironment<'a> {
@@ -231,6 +239,12 @@ impl<'a> OperatorEnvironment<'a> {
             lease_request: None,
             lease: RefCell::new(None),
             plan: RefCell::new(None),
+            aws: BTreeMap::new(),
+            pools: RefCell::new(BTreeMap::new()),
+            engines: RefCell::new(BTreeMap::new()),
+            fills: RefCell::new(BTreeMap::new()),
+            signals: RefCell::new(BTreeMap::new()),
+            fis: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -264,6 +278,11 @@ impl<'a> OperatorEnvironment<'a> {
             "execRan": serde_json::to_value(&*self.exec_ran.borrow()).unwrap_or_default(),
             "nodes": serde_json::to_value(&*self.nodes.borrow()).unwrap_or_default(),
             "paused": serde_json::to_value(&*self.paused.borrow()).unwrap_or_default(),
+            "nodepools": serde_json::to_value(&*self.pools.borrow()).unwrap_or_default(),
+            "engines": serde_json::to_value(&*self.engines.borrow()).unwrap_or_default(),
+            "fills": serde_json::to_value(&*self.fills.borrow()).unwrap_or_default(),
+            "signals": serde_json::to_value(&*self.signals.borrow()).unwrap_or_default(),
+            "fis": serde_json::to_value(&*self.fis.borrow()).unwrap_or_default(),
         })
     }
 
@@ -282,6 +301,16 @@ impl<'a> OperatorEnvironment<'a> {
             serde_json::from_value(field("nodes")).map_err(|e| format!("ledger nodes: {e}"))?;
         *self.paused.borrow_mut() =
             serde_json::from_value(field("paused")).map_err(|e| format!("ledger paused: {e}"))?;
+        *self.pools.borrow_mut() = serde_json::from_value(field("nodepools"))
+            .map_err(|e| format!("ledger nodepools: {e}"))?;
+        *self.engines.borrow_mut() =
+            serde_json::from_value(field("engines")).map_err(|e| format!("ledger engines: {e}"))?;
+        *self.fills.borrow_mut() =
+            serde_json::from_value(field("fills")).map_err(|e| format!("ledger fills: {e}"))?;
+        *self.signals.borrow_mut() =
+            serde_json::from_value(field("signals")).map_err(|e| format!("ledger signals: {e}"))?;
+        *self.fis.borrow_mut() =
+            serde_json::from_value(field("fis")).map_err(|e| format!("ledger fis: {e}"))?;
         Ok(())
     }
 
@@ -1549,6 +1578,7 @@ impl<'a> OperatorEnvironment<'a> {
                 quota,
                 limit_default,
                 limit_default_request,
+                annotations,
                 timeout,
             } => {
                 let objects = super::carve::namespace_objects(
@@ -1557,6 +1587,7 @@ impl<'a> OperatorEnvironment<'a> {
                     quota,
                     limit_default,
                     limit_default_request,
+                    annotations,
                 );
                 let timeout = duration(timeout.as_deref(), Duration::from_secs(300))?;
                 self.create_objects(step, context, name, &objects, timeout)
@@ -1646,6 +1677,19 @@ impl<'a> OperatorEnvironment<'a> {
                 job,
                 wait,
             } => self.delete_runner_pod(step, (context, namespace), (run_of, job), wait.as_deref()),
+            Action::CarveNodepool { .. }
+            | Action::ChaosEngine { .. }
+            | Action::PodChaos { .. }
+            | Action::NetworkChaos { .. }
+            | Action::IoChaos { .. }
+            | Action::TimeChaos { .. }
+            | Action::StressChaos { .. }
+            | Action::DeletePod { .. }
+            | Action::Partition { .. }
+            | Action::FillDisk { .. }
+            | Action::Signal { .. }
+            | Action::AwsFis { .. }
+            | Action::Ec2ForceStop { .. } => self.place_fault(step, a),
         }
     }
 
@@ -1751,6 +1795,8 @@ impl<'a> OperatorEnvironment<'a> {
                 context: ctx.into(),
                 namespace: ns.into(),
                 pod,
+                grace_period: None,
+                force: false,
             },
         )
     }
@@ -2413,7 +2459,20 @@ impl<'a> OperatorEnvironment<'a> {
             | Action::Fence { .. }
             | Action::CarveNode { .. }
             | Action::ArgocdPause { .. }
-            | Action::DeleteRunnerPod { .. } => Err(format!(
+            | Action::DeleteRunnerPod { .. }
+            | Action::CarveNodepool { .. }
+            | Action::ChaosEngine { .. }
+            | Action::PodChaos { .. }
+            | Action::NetworkChaos { .. }
+            | Action::IoChaos { .. }
+            | Action::TimeChaos { .. }
+            | Action::StressChaos { .. }
+            | Action::DeletePod { .. }
+            | Action::Partition { .. }
+            | Action::FillDisk { .. }
+            | Action::Signal { .. }
+            | Action::AwsFis { .. }
+            | Action::Ec2ForceStop { .. } => Err(format!(
                 "{step}: this action is not invertible from a snapshot (refused at validation; reaching here is a rig defect)"
             )),
         }
@@ -3220,7 +3279,10 @@ impl EnsaioEnvironment for OperatorEnvironment<'_> {
                     }) => self.exec_undo(&step, &place, u),
                     Some(Action::CarveNode { .. }) => self.uncarve_node(&step, &place),
                     Some(Action::ArgocdPause { .. }) => self.argocd_unpause(&step, &place),
-                    _ => self.delete_created(&step, &place),
+                    Some(a) => self
+                        .undo_fault(&step, &place, a)
+                        .unwrap_or_else(|| self.delete_created(&step, &place)),
+                    None => self.delete_created(&step, &place),
                 }
             }
             Cleanup::Stop => {
@@ -3247,6 +3309,7 @@ impl EnsaioEnvironment for OperatorEnvironment<'_> {
             AssertionKind::ExecMetric => self.assert_exec_metric(a),
             AssertionKind::ObjectFields => self.assert_object_fields(a),
             AssertionKind::WorkflowJobs => self.assert_workflow_jobs(a),
+            AssertionKind::DeliveryLedger => self.assert_delivery_ledger(a),
             AssertionKind::NaturalStateRestored
             | AssertionKind::StepsCompleted
             | AssertionKind::GuardHeld => Err(format!(

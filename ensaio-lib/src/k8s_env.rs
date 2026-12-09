@@ -971,6 +971,7 @@ impl EnsaioEnvironment for K8sEnvironment {
             | AssertionKind::ExecMetric
             | AssertionKind::ObjectFields
             | AssertionKind::WorkflowJobs
+            | AssertionKind::DeliveryLedger
             | AssertionKind::StepsCompleted
             | AssertionKind::GuardHeld
             | AssertionKind::NaturalStateRestored => Ok(Verdict::Errored {

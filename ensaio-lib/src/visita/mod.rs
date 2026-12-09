@@ -29,17 +29,21 @@
 
 pub mod absorb;
 pub mod carve;
+pub mod chaos;
 pub mod cli;
 pub mod command;
 pub mod config;
 pub mod env;
+pub mod faults;
 pub mod guard;
 pub mod judge;
 pub mod lease;
+pub mod ledger;
 pub mod manifest;
 pub mod pipeline;
 pub mod reap;
 pub mod run;
+pub mod schedule;
 pub mod snapshot;
 pub mod spec;
 pub mod tier;

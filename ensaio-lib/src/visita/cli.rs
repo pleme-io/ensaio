@@ -190,7 +190,29 @@ pub fn prepare(
         }
         spec.fill_target_context(&entry.context);
     }
+    spec.expand_schedules(&super::schedule::SeededScheduler)?;
     spec.validate(&allowed)?;
+    let mut no_aws = Vec::new();
+    for f in &spec.fixtures {
+        if let Some(
+            a @ (super::spec::Action::AwsFis { .. } | super::spec::Action::Ec2ForceStop { .. }),
+        ) = &f.action
+        {
+            let ok = a.contexts().iter().all(|c| {
+                cfg.target_for_context(c)
+                    .is_some_and(|(_, t)| t.aws.is_some())
+            });
+            if !ok {
+                no_aws.push(format!(
+                    "fixture `{}`: its context is not a registry target with `aws` access; cloud credentials come from the target config (targets.<name>.aws.profile/region), never from the spec",
+                    f.name
+                ));
+            }
+        }
+    }
+    if !no_aws.is_empty() {
+        return Err(no_aws.join("\n"));
+    }
     let refusals = super::tier::check(&spec, cfg, windows, now_unix);
     if !refusals.is_empty() {
         return Err(refusals
@@ -379,7 +401,9 @@ pub fn dispatch(cmd: VisitaCommand) -> anyhow::Result<i32> {
             let ev = Evidence::open(&dir)?;
             let op = Operator::new(&runner, &ev, kubeconfig)
                 .with_client_validation(loaded.config.kubectl.client_validation);
-            let mut env = OperatorEnvironment::new(op).with_run(&run_id);
+            let mut env = OperatorEnvironment::new(op)
+                .with_run(&run_id)
+                .with_aws(loaded.config.aws_access());
             if let Some((name, t)) = &loaded.target {
                 let cfg = &loaded.config;
                 let operator = cfg.operator_id();
@@ -532,7 +556,8 @@ fn reap(
                 .with_client_validation(cfg.kubectl.client_validation),
         )
         .with_run(&plan.run)
-        .with_plan(dir.clone(), plan.clone());
+        .with_plan(dir.clone(), plan.clone())
+        .with_aws(cfg.aws_access());
         let report = super::reap::reap(&env, &plan, &natural).map_err(|e| anyhow::anyhow!(e))?;
         let restored = report.verdict.tag() == "held" && report.undo_errors.is_empty();
         all_restored &= restored;

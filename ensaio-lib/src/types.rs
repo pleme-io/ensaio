@@ -338,6 +338,10 @@ pub struct OperatorParams {
     pub run_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<Vec<JobExpect>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duplicates: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planted_gap: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
@@ -562,6 +566,10 @@ pub enum AssertionKind {
         description = "Do the named jobs of a run this trial dispatched (:run-of) reach their expected :conclusion, and do their logs and annotations contain the expected texts, within :timeout? A job still running at the timeout is Falsified with its last state; an unreadable run is Skipped as unobserved."
     )]
     WorkflowJobs,
+    #[schemars(
+        description = "Was every acked record delivered to every sink? A read-only verifier command (:command, in :pod or the first Ready pod of :selector) prints {\"acked\": [ids], \"sinks\": {name: [delivered ids]}}; Held only when no sink misses an acked record other than the planted :planted-gap and duplicates stay within :max-duplicates. A verifier that does not report the planted gap is Skipped as blind."
+    )]
+    DeliveryLedger,
     /// Did every declared step of a visita run? Computed by the runner, never
     /// authored. A trial that aborted — a placement refused, the guard tripped
     /// — answered nothing, so this is a gating precondition: `Skipped` with
@@ -619,7 +627,7 @@ impl AssertionKind {
     /// forced to touch the same file as this list; `tests/catalog_reflection.rs`
     /// fails if the two drift (a new variant added to the enum but not
     /// here, or vice versa).
-    pub const ALL: [AssertionKind; 19] = [
+    pub const ALL: [AssertionKind; 20] = [
         AssertionKind::EphemeralStorageOnly,
         AssertionKind::EnvironmentHealth,
         AssertionKind::AuthserviceAdmission,
@@ -636,6 +644,7 @@ impl AssertionKind {
         AssertionKind::ExecMetric,
         AssertionKind::ObjectFields,
         AssertionKind::WorkflowJobs,
+        AssertionKind::DeliveryLedger,
         AssertionKind::StepsCompleted,
         AssertionKind::GuardHeld,
         AssertionKind::NaturalStateRestored,

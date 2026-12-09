@@ -114,6 +114,7 @@ pub fn run(spec: &VisitaSpec, env: &OperatorEnvironment<'_>) -> Result<VisitaRep
     for b in &spec.branch_contains {
         env.check_branch("start", b)?;
     }
+    env.preflight(spec)?;
     let natural = snapshot::capture(env.operator(), &spec.natural_state, "natural-state")?;
     let _ = ev.write(
         "natural-state.json",
@@ -237,6 +238,13 @@ pub fn run(spec: &VisitaSpec, env: &OperatorEnvironment<'_>) -> Result<VisitaRep
                 None => (format!("undo {n}"), "not placed".into()),
             },
             Step::Phase(name) => (format!("phase {name}"), "begin".into()),
+            Step::Schedule(s) => {
+                aborted = Some(format!(
+                    "schedule seed {} was never expanded into steps; load the spec through `prepare`",
+                    s.seed
+                ));
+                ("schedule".into(), "not expanded".into())
+            }
         };
         let rec = StepRecord {
             at: now(),

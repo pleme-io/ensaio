@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::faults::Label;
 use super::spec::{Peer, Quantity};
 
 pub const RUN_LABEL: &str = "ensaio.pleme.io/run";
@@ -21,11 +22,21 @@ pub fn namespace_objects(
     quota: &[Quantity],
     limit_default: &[Quantity],
     limit_default_request: &[Quantity],
+    annotations: &[Label],
 ) -> Vec<Value> {
-    let mut out = vec![json!({
+    let mut ns = json!({
         "apiVersion": "v1", "kind": "Namespace",
         "metadata": {"name": name, "labels": {RUN_LABEL: run}},
-    })];
+    });
+    if !annotations.is_empty() {
+        ns["metadata"]["annotations"] = Value::Object(
+            annotations
+                .iter()
+                .map(|a| (a.key.clone(), Value::String(a.value.clone())))
+                .collect(),
+        );
+    }
+    let mut out = vec![ns];
     if !quota.is_empty() {
         out.push(json!({
             "apiVersion": "v1", "kind": "ResourceQuota",
