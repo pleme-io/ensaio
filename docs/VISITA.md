@@ -36,7 +36,7 @@ ensaio visita reap --target <name> | --context <ctx> [--run <id>] [--config f.ya
 | `:natural-state` | selections (context, namespace, kinds, name globs, selector, kept status paths) captured before the first write and diffed after the last undo |
 | `:fixtures` | changes, each with an `:action` and a `:cleanup` |
 | `:assertions` | operator-side observations |
-| `:steps` | `(:place f)` `(:observe a)` `(:wait d)` `(:undo f)` `(:phase name)`, in order |
+| `:steps` | `(:place f)` `(:observe a)` `(:wait d)` `(:undo f)` `(:phase name)` `(:schedule …)` (expanded at load), in order |
 | `:restore` | fixtures placed after every undo, before the diff (a sync back to the natural revision) |
 | fixture `:undo-phase after-restore` | undo this fixture only after the `:restore` fixtures ran and the restore check settled — for what the restore still needs (a proxy the pinned clients point at until the sync points them back). That check leaves the fixture's created objects out (`restore-diff-held.json`); the final diff, after its undo, must find them gone. Last on a guard trip too. Refused where the cleanup has nothing to defer (`stop`, `transient`, `retained`) |
 | `:guard` | pods that must stay Ready, not restart, and stay `:liveness-margin` (default 2) short of their liveness probe's `failureThreshold` — consecutive failures counted from `Unhealthy` events since the guard began, threshold and period read from the pod's own probe; a trip undoes at once — every fixture on the pod that tripped it first, then every other resize, then the rest in reverse placement order |
@@ -62,6 +62,8 @@ ensaio visita reap --target <name> | --context <ctx> [--run <id>] [--config f.ya
 | `argocd-pause` (`:effect mutate`) | `own-inverse` (required) | put back the snapshotted `spec.syncPolicy` exactly (keys added since are removed), or the snapshotted `skip-reconcile` annotation |
 | `apply-manifest` (`kubectl create`, `:effect create`) | `own-inverse` (required) | delete exactly the objects it created, each only while it carries the uid recorded at creation, then wait (bounded by `:timeout`, default `120s`) until they are gone; refused before any write if ANY object in the manifest already exists |
 | `exec` (a mutating `kubectl exec`) | `own-inverse` with `:undo-argv`, else `transient` (required — an exec with neither is refused at load) | `:undo-argv` run in every pod the argv was attempted in; a non-zero exit fails the placement, which aborts the trial and undoes it |
+| `carve-nodepool`, `chaos-engine`, `pod-chaos`, `network-chaos`, `io-chaos`, `time-chaos`, `stress-chaos`, `partition`, `fill-disk`, `signal` (`stop`), `aws-fis` | `own-inverse` (required) | see [Test hardware, a chaos engine, and faults](#test-hardware-a-chaos-engine-and-faults) |
+| `delete-pod`, `signal` (`cont`/`term`/`kill`), `ec2-force-stop` | `transient` (required) | none; each still checks that it took effect |
 
 ### `delete-runner-pod`
 
@@ -178,6 +180,16 @@ targets:
       allow: [carve-namespace, fence, apply-manifest, annotate, patch]
       requiresWindow: false
       windowTag: stage-us        # optional; default: the target name
+  lab:
+    context: lab-ctx
+    tier: development
+    aws:                         # the only source of cloud credentials for aws-fis / ec2-force-stop
+      profile: lab
+      region: region-1
+    carve:
+      allow: [carve-namespace, fence, apply-manifest, carve-nodepool, chaos-engine,
+              pod-chaos, network-chaos, io-chaos, time-chaos, stress-chaos,
+              delete-pod, partition, fill-disk, signal, aws-fis, ec2-force-stop]
 lease:
   enabled: true                  # prescribed default
   ttl: 2h                        # prescribed default
@@ -203,7 +215,10 @@ checked when the spec loads, before anything is read:
 - its class (the action's kebab name: `annotate`, `patch`, `resize-pod`,
   `rollout-restart`, `dispatch-workflow`, `argo-sync`,
   `rabbitmq-close-connections`, `apply-manifest`, `exec`, `carve-namespace`,
-  `fence`, `carve-node`, `argocd-pause`) must be in `carve.allow`;
+  `fence`, `carve-node`, `argocd-pause`, `delete-runner-pod`, `carve-nodepool`,
+  `chaos-engine`, `pod-chaos`, `network-chaos`, `io-chaos`, `time-chaos`,
+  `stress-chaos`, `delete-pod`, `partition`, `fill-disk`, `signal`, `aws-fis`,
+  `ec2-force-stop`) must be in `carve.allow`;
 - on a `requiresWindow` target, a guardrail change window tagged `windowTag`
   must be open now. Windows are read from guardrail's own files
   (`windows.d/*.json`, `{"changeWindows":[{"name","tag","start","end"}]}`, UTC
@@ -306,6 +321,203 @@ run restored.
 | `qual-carve-guard-refused` | refused at validate (negative control) | production target: `carve-node` not allowed; `carve-namespace` outside a window |
 | `qual-carve-reap` | reap: held | run with `--lease-ttl 30s` killed (`kill -9`) mid-wait with the namespace carved; `reap` before expiry found nothing, `--run` as another operator was refused, after expiry it deleted the namespace and the lease and judged the diff held |
 
+## Test hardware, a chaos engine, and faults
+
+A trial can bring its own hardware and its own chaos engine, break things on
+them in a seeded order, and judge zero data loss — and still prove the cluster
+is back. Every class below is its own tier-guard class (a target lists it in
+`carve.allow`), carries its own inverse, checks that the fault actually took
+effect (a fault that did nothing fails its placement, which aborts the trial
+and undoes it), writes its evidence into the run directory, and is refused at
+load when its shape is wrong. `specs/lab-chaos-delivery.visita.lisp` composes
+them.
+
+| class | cleanup | inverse | took effect when |
+|---|---|---|---|
+| `carve-nodepool` (`:effect create`) | `own-inverse` | delete the warm-up Deployment and the NodePool by uid, then wait (`:timeout`, default `15m`) until no node labelled `karpenter.sh/nodepool=<name>` is left; a node that outlives it is an undo error naming it | a warm-up node is Ready (with `:warm-up`), else the NodePool reports `Ready` |
+| `chaos-engine` (`:effect create`) | `own-inverse` | delete every created object by uid (CRDs and webhook configurations included) and wait until gone; then list both webhook configuration kinds — any chaos webhook left is a **hard failure** naming each one | every rendered Deployment is Available and every DaemonSet has all desired pods Ready |
+| `pod-chaos`, `network-chaos`, `io-chaos`, `time-chaos`, `stress-chaos` (`:effect create`) | `own-inverse` | delete the chaos object by uid and wait until its finalizer has recovered the target | the object's status reports `AllInjected`, or every record `Injected` (default wait `2m`) |
+| `delete-pod` (`:effect mutate`) | `transient` | none; the controller replaces the pod | every deleted pod reads NotFound or with another uid |
+| `partition` (`:effect create`) | `own-inverse` | delete the NetworkPolicies by uid | the declared probe exits 0 before the cut (else refused) and non-zero after it |
+| `fill-disk` (`:effect create`) | `own-inverse` | `rm -f` the one file it allocated (in a pod of the selector if the first is gone) | `df` reads at most `:leave-free` (plus 2%, at least 16Mi) after the allocation |
+| `signal` (`:effect mutate`) | `own-inverse` for `stop`, `transient` otherwise | `CONT` to every pid still stopped, then `/proc/<pid>/stat` must leave `T` | `stop`: every pid in state `T`; `cont`: none in `T`; `term`/`kill`: the pids are gone |
+| `aws-fis` (`:effect mutate`) | `own-inverse` | stop the experiment if still pending, initiating or running (awaited), then delete the template if this run created it | the experiment reaches `running` or `completed`; `failed`, `stopped` or `cancelled` fails the placement |
+| `ec2-force-stop` (`:effect mutate`) | `transient` | none; the NodePool replaces the instance | the instance reads `stopping`, `stopped`, `shutting-down` or `terminated` |
+
+### `carve-nodepool`
+
+```lisp
+(:name "hardware" :effect create :cleanup own-inverse
+ :action (:carve-nodepool (:name "lab-isolated"
+          :node-class (:group "karpenter.k8s.aws" :kind "EC2NodeClass" :name "lab-class")
+          :taint-key "lab.example/isolated" :taint-value "true"
+          :label-key "lab.example/pool" :label-value "lab-isolated"
+          :arch ("arm64") :capacity-types ("on-demand")
+          :instance-categories ("m") :instance-sizes ("xlarge")
+          :requirements ((:key "topology.kubernetes.io/zone" :operator "In" :values ("zone-a")))
+          :cpu-limit "16" :memory-limit "64Gi" :ttl "6h"
+          :warm-up (:namespace "lab" :image "registry.k8s.io/pause:3.9")
+          :timeout "15m")))
+```
+
+Creates a `karpenter.sh/v1` NodePool referencing the named node class (read
+before anything is written; a missing class refuses the run), with one
+`NoSchedule` taint and one template label, the declared requirements and
+limits, `expireAfter` from `:ttl` (else `Never`), and disruption that cannot
+consolidate during the trial (`WhenEmpty`, `consolidateAfter: Never`, a
+`nodes: "0"` budget). `:warm-up` places a pause Deployment that tolerates the
+taint and selects the label, so a node exists before later fixtures; it is
+removed first on undo. The `:natural-state` must select `nodepools…` and
+`nodes` by a selector naming the label key, or the spec is refused at load:
+the restore diff then proves the hardware is gone.
+
+### `chaos-engine`
+
+```lisp
+(:name "engine" :effect create :cleanup own-inverse :after ("hardware")
+ :action (:chaos-engine (:namespace "lab-chaos"
+          :chart "chaos-mesh" :repo "https://charts.chaos-mesh.org" :version "2.7.2"  ; or :manifest "rendered.yaml"
+          :node-selector ((:key "lab.example/pool" :value "lab-isolated"))
+          :tolerations ((:key "lab.example/isolated" :value "true"))
+          :socket-path "/run/containerd/containerd.sock" :runtime "containerd"
+          :dns-server #f :timeout "10m")))
+```
+
+Installs Chaos Mesh from a pinned chart (`helm template --include-crds`, a
+values file with `controllerManager.enableFilterNamespace: true`, the runtime
+and socket path, the node selector and tolerations, no dashboard) or from a
+pre-rendered `:manifest` (relative to the spec). Every Deployment, DaemonSet,
+StatefulSet and Job is pinned to the node selector and tolerations whatever the
+source says; every object carries `ensaio.pleme.io/run`; the namespace is
+created first and deleted last. Refused before anything is read into the
+snapshot if any `*.chaos-mesh.org` CRD or chaos webhook configuration already
+exists — a visita never adopts an install it did not make. With namespace
+filtering on, only namespaces annotated `chaos-mesh.org/inject: enabled` can be
+injected: give the carved namespace `:annotations ((:key
+"chaos-mesh.org/inject" :value "enabled"))`. When the trial carves a nodepool,
+the engine must select its label and tolerate its taint (load-rejected
+otherwise). A chart needs an exact `:version`.
+
+### Chaos fixtures
+
+```lisp
+(:name "kill-sink" :effect create :cleanup own-inverse :after ("engine")
+ :action (:pod-chaos (:scope (:namespace "lab" :selector "app=sink" :mode one)   ; one|all|fixed|fixed-percent|random-max-percent (+ :value)
+          :action pod-kill :duration "30s" :timeout "2m")))                     ; pod-kill|pod-failure|container-kill
+(:network-chaos (:scope … :fault (:partition (:direction both :target-selector "app=store"))))  ; to|from|both
+(:network-chaos (:scope … :fault (:loss (:loss "25" :correlation "0"))))
+(:network-chaos (:scope … :fault (:delay (:latency "200ms" :jitter "50ms"))))
+(:network-chaos (:scope … :fault (:bandwidth (:rate "1mbps" :limit 100 :buffer 10000))))
+(:network-chaos (:scope … :fault (:dns (:action error :patterns ("store.lab.*")))))  ; a DNSChaos
+(:io-chaos (:scope … :volume-path "/data" :path "/data/**" :fault (:fault (:errno 5)) :methods ("fsync") :percent 50))
+(:io-chaos (:scope … :volume-path "/data" :fault (:latency (:delay "100ms"))))
+(:time-chaos (:scope … :time-offset "-10m" :clock-ids ("CLOCK_REALTIME")))
+(:stress-chaos (:scope … :cpu (:workers 2 :load 80) :memory (:workers 1 :size "256MB")))
+```
+
+Each renders one `chaos-mesh.org/v1alpha1` object named `ensaio-<fixture>`
+in the scope's namespace, created through the apply-manifest machinery and
+deleted by uid. Selectors are equality terms (`k=v,k2=v2`). The trial must
+hold a `chaos-engine` fixture placed (or `:after`) before each one.
+
+### `delete-pod`
+
+```lisp
+(:name "lose-producer" :effect mutate :cleanup (:transient (:reason "its Deployment replaces it"))
+ :action (:delete-pod (:namespace "lab" :selector "app=producer" :pick one :seed 3   ; one|all|(:count n)
+          :grace-period 0 :force #t :timeout "2m")))
+```
+
+Pods are sorted by name and shuffled by `:seed` (default 0), so the same seed
+deletes the same pods. A `:count` larger than the selection is refused before
+any write. The deleted names and uids, and the pods that replaced them, are
+`steps.jsonl` lines.
+
+### `partition`
+
+```lisp
+(:name "cut" :effect create :cleanup own-inverse
+ :action (:partition (:namespace "lab" :selector "app=producer"
+          :peer-namespace "lab" :peer-selector "app=store" :direction to :deny-dns #t
+          :probe (:container "producer" :argv ("nc" "-z" "-w" "2" "store" "5432")) :timeout "60s")))
+```
+
+`to` cuts A→B (an Egress policy on A admitting every pod but B's, and an
+Ingress policy on B admitting every pod but A's); `from` mirrors it; `both`
+does both. Each admitted peer is a complement term (`NotIn` on the namespace
+or on one label), so nothing but the peer is cut; `:deny-dns` also leaves
+`kube-system/k8s-app=kube-dns` out of the egress. A NetworkPolicy can only add
+allows, so pods another policy already isolates in that direction (a `fence`)
+are refused before any write: the partition would widen that policy or be
+admitted by it — use `network-chaos` `:partition` there. The probe runs (read
+only) in a Ready pod of the cut side: it must succeed before the cut and fail
+after it.
+
+### `fill-disk`
+
+```lisp
+(:name "full" :effect create :cleanup own-inverse
+ :action (:fill-disk (:namespace "lab" :selector "app=store" :container "store"
+          :path "/data" :leave-free "64Mi" :file ".ensaio-fill")))
+```
+
+Reads `df -P -k <path>` (the Available column, by header), allocates
+`available - leave-free` bytes with `fallocate` into one file under `:path`,
+and reads `df` again. Refused before any write when the path already has no
+more than `:leave-free`. The undo removes exactly that file.
+
+### `signal`
+
+```lisp
+(:name "freeze" :effect mutate :cleanup own-inverse
+ :action (:signal (:namespace "lab" :pod "store-0" :container "store" :process "postgres" :signal stop)))
+```
+
+Finds the pids with `pgrep -x <process>` and sends `kill -s <SIG>`. PID 1 is
+refused (a signal to a container's init is ignored without a handler, or ends
+the container) unless `:shares-process-namespace #t`, which is checked against
+the pod's own `spec.shareProcessNamespace`.
+
+### `aws-fis` and `ec2-force-stop`
+
+```lisp
+(:name "fis" :effect mutate :cleanup own-inverse
+ :action (:aws-fis (:template-id "EXT0000000000")))          ; or a typed template:
+(:aws-fis (:role-arn "arn:aws:iam::000000000000:role/lab-fis"
+           :template (:description "stop one lab instance"
+                      :actions ((:name "stop" :action-id "aws:ec2:stop-instances" :targets ((:key "Instances" :value "lab"))))
+                      :targets ((:name "lab" :resource-type "aws:ec2:instance" :selection-mode "COUNT(1)"
+                                 :resource-tags ((:key "lab.example/pool" :value "lab-isolated")))))))
+(:name "stop" :effect mutate :cleanup (:transient (:reason "the NodePool replaces it"))
+ :action (:ec2-force-stop (:nodepool "hardware" :timeout "5m")))
+```
+
+Both run the closed `aws` verb (`aws [--profile p] [--region r] --output json
+fis|ec2 …`). Credentials come only from the target: `targets.<name>.aws.profile`
+and `.region` in the visita config; a spec has no field for them, and a spec
+whose aws fixture's context is not a target with `aws` is refused at load. A
+typed template gets `stopConditions: none` and the run tag, and is deleted on
+undo; a `:template-id` is read before anything is written. `ec2-force-stop`
+names a `carve-nodepool` fixture (load-rejected otherwise), takes the first
+Ready node of that pool by name, and force-stops the instance in its
+`providerID`.
+
+### `(:schedule …)`
+
+```lisp
+(:schedule (:seed 7 :duration "20m" :interval ("45s" "120s") :hold ("30s" "90s")
+            :faults ("kill-sink" "slow-sink" "fsync-fails" "lose-producer") :max-concurrent 2))
+```
+
+Expanded when the spec is prepared (validate, snapshot, diff, run) into
+ordinary `(:phase …)`, `(:place …)`, `(:wait "Nms")` and `(:undo …)` steps:
+a start every `:interval` (uniform between the two bounds), each fault held for
+`:hold` (default: the interval), never more than `:max-concurrent` at once and
+never one fault twice at once, everything undone by `:duration`. The same seed
+gives the same steps, and the expanded steps are what `plan.json` records, so
+validation, the tier guard and the reaper see ordinary steps. The generator is
+`schedule::SeededScheduler` behind the `FaultScheduler` trait.
+
 ## Observations (operator-side kinds)
 
 `RolloutSurgeBound` (recorded from `:record-from`, judged per generation on the
@@ -317,7 +529,9 @@ declared read-only command's number, recorded from a fixture, judged by
 annotation texts) · `ObjectFields` (one object of any group, version and
 kind, namespaced with `:target-namespace` or cluster-scoped without it, polled
 every `:interval` until its `:wait-until` predicates hold or `:timeout` passes,
-then judged by its `:expect` predicates; see below). Computed, never authored: `NaturalStateRestored`,
+then judged by its `:expect` predicates; see below) · `DeliveryLedger`
+(a declared verifier's acked ledger against each sink's delivered set, with a
+required positive control; see below). Computed, never authored: `NaturalStateRestored`,
 `StepsCompleted` and `GuardHeld` (the last two are gating preconditions, so an
 aborted or guard-stopped run is Inconclusive even with a clean restore). A trip
 is `GuardHeld` **Falsified**, never Skipped: its finding names the pod, the
@@ -384,6 +598,29 @@ Every read is appended to `object-<id>.jsonl`; the final selected fields and
 how the watch ended are in `object-<id>.json`, and the per-field values are the
 verdict's subjects in `report.json` and `summary.md`.
 
+### DeliveryLedger
+
+```lisp
+(:id "delivered" :kind DeliveryLedger :target "sinks" :target-namespace "lab"
+ :selector "app=producer" :container "producer"            ; or :pod
+ :command ("verify-ledger" "--json") :planted-gap "planted-0" :max-duplicates 10)
+```
+
+Runs the declared verifier (a read-only exec, like `ExecMetric`) and reads its
+JSON: `{"acked": [ids], "sinks": {"<sink>": [delivered ids]}}`. Per sink it
+computes missing, duplicates, unexpected and gaps (numeric ids folded into
+ranges) through the `LedgerChecker` trait (`ledger::SetChecker`). The positive
+control is required at load: `:planted-gap` names an acked id that was never
+delivered on purpose, and every sink must report it missing.
+
+| what the verifier showed | verdict |
+|---|---|
+| every sink reports the planted gap, nothing else missing, duplicates within `:max-duplicates` (default 0) | Held |
+| an acked id other than the planted one missing from a sink, or too many duplicates | Falsified, naming the sink and the ids |
+| a sink that does not report the planted gap, a verifier that exits non-zero or prints no `acked`/`sinks` | Skipped, `unobserved (blind)` |
+
+The per-sink report and the verdict are `ledger-<id>.json`.
+
 ## Seals and their tiers
 
 | guarantee | tier |
@@ -403,6 +640,13 @@ verdict's subjects in `report.json` and `summary.md`.
 | two runs over the same selection at once | run-caught before the first write (the lease list); only-mitigated, since list-then-create is not atomic and two creates in the same instant can both pass |
 | a carve fixture without its own inverse; a NoExecute taint | load-rejected; unrepresentable (carve-node has no effect field) |
 | a dead run left behind | run-caught by `reap` once its lease expires; only-mitigated until the operator runs it |
+| a fault that did not take effect (a pod not replaced, a cut the probe still crosses, a fill `df` does not see, a signal `/proc` does not show, an experiment that never runs, an instance still running, a chaos never injected) | run-caught at placement, which aborts and undoes |
+| adopting a chaos engine someone else installed | run-caught before the snapshot (`*.chaos-mesh.org` CRDs or chaos webhooks present) |
+| a chaos webhook left after the engine's undo | run-caught; a hard undo failure naming each configuration |
+| hardware that outlives its NodePool | run-caught by the bounded node wait and by the restore diff over the labelled nodes |
+| cloud credentials in a spec | unrepresentable (no field); an aws fixture without target `aws` access is load-rejected |
+| a delivery verdict from a verifier that cannot see a gap | load-rejected without `:planted-gap`; Skipped when the planted gap is not reported |
+| an unpinned engine chart, an unpinned engine, a nodepool without limits or without a natural state over its hardware | load-rejected |
 
 ## Shared primitives and merges (recorded 2026-09-30)
 
@@ -431,6 +675,12 @@ verdict's subjects in `report.json` and `summary.md`.
   shinryu-mcp's schema and UDFs, the pangea/lava dashboards, and one private
   runbook. No flake input and no workflow depends on it. See burst-forge's
   README.
+- **Owed: vendaval's fault schedule and delivery-ledger checker.** The
+  `(:schedule …)` generator (`schedule::FaultScheduler`, local
+  `SeededScheduler`) and the delivery-ledger checker (`ledger::LedgerChecker`,
+  local `SetChecker`) are traits so pleme-io/vendaval's pure seeded schedule
+  generator and per-sink ledger checker can replace the local ones once they
+  are released; until then the local implementations are the only copy.
 - **Owed inside ensaio: one budgeted poll.** viveiro's `cycle.rs` (come-up,
   drain, teardown budgets over an injectable `Clock`) and visita (await run,
   stop run, resize convergence, rollout watch, exec record, restore settle — six
@@ -450,6 +700,11 @@ never retried. The tests load each through the tier guard and rehearse it end to
 end in the in-memory cluster; a target that does not allow `delete-runner-pod`
 refuses the two that lose a runner. Their real-named twins are in the private nix
 repo.
+
+`specs/lab-chaos-delivery.visita.lisp` (neutral names: namespace `lab`,
+nodepool `lab-isolated`) composes carve-namespace, fence, carve-nodepool,
+chaos-engine, a workload, a seeded fault schedule and a DeliveryLedger; the
+tests load it through the tier guard with every class allowed.
 
 Public, neutral: `specs/qual-envtrial*.visita.lisp` (the local qualification,
 its missing-inverse negative control, and the resize/guard negative controls,
