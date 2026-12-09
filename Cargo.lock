@@ -3006,6 +3006,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "humantime",
+ "k8s-openapi",
  "kube",
  "serde",
  "serde_json",

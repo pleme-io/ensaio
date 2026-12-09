@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
-  "cargo_lock_sha256": "822ea4322b0b6f94b1181432effe4acda66e9878a1f79dc7d2b893f2ad7f7a83",
+  "cargo_lock_sha256": "12bbbb98e8c1724785fd220a1f61ebc5423b27087f6dbfd3c229cd8ad8989bd4",
   "manifest_sha256": {
     "Cargo.toml": "58bd9e2f2e33df14812f09a9568333d6e374ec2fa38d21775fa5ca0b5acd8eb6",
     "ensaio-lib/Cargo.toml": "bcf82482c8f48fe158375bed63b64741d9e018d16e5733c234997a0dbe546889",
     "ensaio-mcp/Cargo.toml": "aa6add0798a9f5f3ca3a367694c042111758403cad7069939efd79513a9f0146",
-    "utsuroi-lifecycle/Cargo.toml": "cb9cd8ffa3ac360499d4a24276c45b0347305663c692303bda2f6f5c7513b053"
+    "utsuroi-lifecycle/Cargo.toml": "56a892c927a18fdd02b4dd4c88560a42ca68eb34ba5010576b0b00323413c2f1"
   },
   "target_resolves": {
     "base": {
@@ -10278,7 +10278,9 @@
             "name": "kube",
             "package_key": "kube-0.99.0",
             "kind": "normal",
-            "features": [],
+            "features": [
+              "client"
+            ],
             "uses_default_features": false,
             "optional": false,
             "target": null,
