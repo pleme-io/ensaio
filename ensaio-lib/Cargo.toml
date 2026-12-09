@@ -46,7 +46,7 @@ kube = { version = "0.99", default-features = false, features = ["client", "rust
 # to be a direct dependency. Pinned to the same major kube-core resolves ("4"),
 # because a mismatch here is a type error at the call site, not a version warning.
 json-patch = "4"
-k8s-openapi = { version = "0.24", features = ["latest"] }
+k8s-openapi = { version = "0.24", features = ["v1_32"] }
 # `default-features = false` is LOAD-BEARING, not tidiness. cargo features are
 # additive: asking for "rustls-tls" does not turn OFF reqwest's default
 # "default-tls", so the graph carried BOTH — hyper-tls -> native-tls ->
