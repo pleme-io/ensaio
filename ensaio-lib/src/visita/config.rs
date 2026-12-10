@@ -178,6 +178,48 @@ pub struct Windows {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
+pub struct SimulationPolicy {
+    pub enabled: bool,
+    pub max_age: String,
+    pub name_patterns: Vec<String>,
+}
+
+impl Default for SimulationPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_age: "24h".into(),
+            name_patterns: vec!["repro".into(), "simulat".into()],
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Hazard {
+    pub id: String,
+    pub enabled: bool,
+    pub images_all: Vec<Vec<String>>,
+    pub satisfied_by: Vec<String>,
+    pub why: String,
+    pub read: String,
+}
+
+impl Default for Hazard {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: true,
+            images_all: Vec::new(),
+            satisfied_by: Vec::new(),
+            why: String::new(),
+            read: String::new(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Kubectl {
     pub client_validation: bool,
 }
@@ -199,6 +241,8 @@ pub struct VisitaConfig {
     pub kubectl: Kubectl,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operator: Option<String>,
+    pub simulation: SimulationPolicy,
+    pub hazards: Vec<Hazard>,
 }
 
 pub const APP: &str = "visita";
@@ -276,6 +320,20 @@ impl VisitaConfig {
         }
         if self.lease.enabled && humantime::parse_duration(&self.lease.ttl).is_err() {
             errs.push(format!("lease.ttl `{}` is not a duration", self.lease.ttl));
+        }
+        if self.simulation.enabled && humantime::parse_duration(&self.simulation.max_age).is_err() {
+            errs.push(format!(
+                "simulation.maxAge `{}` is not a duration",
+                self.simulation.max_age
+            ));
+        }
+        for h in &self.hazards {
+            if h.id.is_empty() || h.images_all.is_empty() || h.why.is_empty() {
+                errs.push(format!(
+                    "hazard `{}`: id, imagesAll and why are required",
+                    h.id
+                ));
+            }
         }
         if errs.is_empty() {
             Ok(())

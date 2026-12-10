@@ -321,6 +321,40 @@ run restored.
 | `qual-carve-guard-refused` | refused at validate (negative control) | production target: `carve-node` not allowed; `carve-namespace` outside a window |
 | `qual-carve-reap` | reap: held | run with `--lease-ttl 30s` killed (`kill -9`) mid-wait with the namespace carved; `reap` before expiry found nothing, `--run` as another operator was refused, after expiry it deleted the namespace and the lease and judged the diff held |
 
+## Simulating a live system: `:simulates` (load-rejected)
+
+A repro's numbers transfer only at the subject's live versions and size. A spec
+that declares `:simulates`, or whose name or claim matches
+`simulation.namePatterns` (default `repro`, `simulat`), is refused at load
+unless the manifests hold (`vendaval::fidelity::check`):
+
+```lisp
+:simulates (:subject "subject-x"
+  :versions ((:component "store" :live "26.6.1" :simulated "26.6.1"
+              :source "SELECT version() on the live store" :read-at "2026-12-10T11:00:00Z"))
+  :capacity ((:component "store" :subject "3 x 16 vCPU" :simulation "3 x 16 vCPU" :placement dedicated))
+  :fidelity ((:aspect "traffic" :status approximated :why "generated at the observed rate")))
+```
+
+| Refused | Fix |
+|---|---|
+| a version row without `:source` or `:read-at`, or read more than `simulation.maxAge` (24h) ago | read it from the live system again |
+| `:live` differs from `:simulated`, or `:placement shared`, with no fidelity row for that component | run at the live version on dedicated nodes, or add an `approximated` / `not-matched` row with `:why` |
+| an empty table, a fidelity row without `:why` | fill it |
+
+`report.json` carries `simulation` (subject, `blake3:` manifest hash, fidelity
+rows, manifest) and `summary.md` opens with the fidelity table. Off:
+`simulation.enabled: false`, or `:not-a-simulation "<why>"` on one spec.
+
+### Hazards: an image pair that cannot reach the carve
+
+`hazards` in the config name image pairs whose real behaviour bypasses the
+carved stack (`imagesAll`: groups of image substrings, all present in the
+spec's `:apply-manifest` manifests). Such a spec is refused unless `:rungs`
+names one of the hazard's `satisfiedBy` rungs; the refusal carries `why` and
+`read`. A hazard turns off with `enabled: false`. Tests:
+`ensaio-lib/tests/visita_simulation_test.rs`.
+
 ## Test hardware, a chaos engine, and faults
 
 A trial can bring its own hardware and its own chaos engine, break things on

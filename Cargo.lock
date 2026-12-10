@@ -3022,7 +3022,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 [[package]]
 name = "vendaval"
 version = "0.1.2"
-source = "git+https://github.com/pleme-io/vendaval?rev=8db74cf4ed32831b4b1fbe5e061bcad93071e25b#8db74cf4ed32831b4b1fbe5e061bcad93071e25b"
+source = "git+https://github.com/pleme-io/vendaval?rev=1b9f40fac6983bc22b1dc806cd237c249f3f09c9#1b9f40fac6983bc22b1dc806cd237c249f3f09c9"
 dependencies = [
  "serde",
  "serde_json",

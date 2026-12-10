@@ -92,6 +92,12 @@ pub struct VisitaSpec {
     /// (humantime, e.g. `"10m"`). Default: one immediate comparison.
     #[serde(default)]
     pub settle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulates: Option<vendaval::fidelity::Simulation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_a_simulation: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rungs: Vec<String>,
 }
 
 /// A set of objects that make up part of the natural state.

@@ -213,6 +213,10 @@ pub fn prepare(
     if !no_aws.is_empty() {
         return Err(no_aws.join("\n"));
     }
+    let gated = super::simulation::gate(&spec, cfg, now_unix);
+    if !gated.is_empty() {
+        return Err(gated.join("\n"));
+    }
     let refusals = super::tier::check(&spec, cfg, windows, now_unix);
     if !refusals.is_empty() {
         return Err(refusals

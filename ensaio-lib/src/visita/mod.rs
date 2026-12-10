@@ -44,6 +44,7 @@ pub mod pipeline;
 pub mod reap;
 pub mod run;
 pub mod schedule;
+pub mod simulation;
 pub mod snapshot;
 pub mod spec;
 pub mod tier;

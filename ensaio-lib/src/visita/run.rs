@@ -86,6 +86,8 @@ pub struct VisitaReport {
     pub restore: RestoreDiff,
     pub results: Vec<AssertionResult>,
     pub receipt: CertificationReceipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulation: Option<super::simulation::SimulationRecord>,
 }
 
 impl VisitaReport {
@@ -521,6 +523,7 @@ pub fn run(spec: &VisitaSpec, env: &OperatorEnvironment<'_>) -> Result<VisitaRep
         restore,
         results,
         receipt,
+        simulation: super::simulation::record(spec),
     };
     let _ = ev.write(
         "report.json",
@@ -666,6 +669,39 @@ fn summary(r: &VisitaReport) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "# visita: {}\n", r.name);
     let _ = writeln!(s, "{}\n", r.claim);
+    if let Some(sim) = &r.simulation {
+        let _ = writeln!(
+            s,
+            "## Fidelity: {} (manifest `{}`)\n\n| aspect | status | why |\n|---|---|---|",
+            sim.subject, sim.manifest_hash
+        );
+        for f in &sim.fidelity {
+            let _ = writeln!(s, "| {} | {:?} | {} |", f.aspect, f.status, f.why);
+        }
+        let _ = writeln!(
+            s,
+            "\n| component | live | simulated | source | read at |\n|---|---|---|---|---|"
+        );
+        for v in &sim.manifest.versions {
+            let _ = writeln!(
+                s,
+                "| {} | {} | {} | {} | {} |",
+                v.component, v.live, v.simulated, v.source, v.read_at
+            );
+        }
+        let _ = writeln!(
+            s,
+            "\n| component | subject | simulation | placement |\n|---|---|---|---|"
+        );
+        for c in &sim.manifest.capacity {
+            let _ = writeln!(
+                s,
+                "| {} | {} | {} | {:?} |",
+                c.component, c.subject, c.simulation, c.placement
+            );
+        }
+        let _ = writeln!(s);
+    }
     let _ = writeln!(
         s,
         "- verdict: **{:?}**\n- window: {} .. {}\n- natural state: `{}`\n- restore: {} checked, {} differing, {} missing, {} extra, {} allowed changes, {} attempt(s)\n",
