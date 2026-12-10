@@ -8,7 +8,7 @@ use ensaio::visita::command::{Evidence, Exec, Operator, Runner};
 use ensaio::visita::config::{FixtureClass, VisitaConfig};
 use ensaio::visita::lease::{self, LeaseRequest, RunPlan};
 use ensaio::visita::tier::TierRefusal;
-use ensaio::visita::{OperatorEnvironment, VisitaSpec, run, snapshot};
+use ensaio::visita::{OperatorEnvironment, Selection, VisitaSpec, run, snapshot};
 use ensaio::{CertVerdict, load_one};
 use serde_json::{Value, json};
 
@@ -290,7 +290,8 @@ const NATURAL: &str = r#":natural-state ((:context "lab-ctx" :namespace "lab" :k
                   (:context "lab-ctx" :namespace "default" :kinds ("namespaces") :selector "ensaio.pleme.io/run")
                   (:context "lab-ctx" :namespace "lab" :kinds ("networkpolicies"))
                   (:context "lab-ctx" :namespace "default" :kinds ("nodes"))
-                  (:context "lab-ctx" :namespace "argocd" :kinds ("applications.argoproj.io")))"#;
+                  (:context "lab-ctx" :namespace "argocd" :kinds ("applications.argoproj.io"))
+                  (:context "lab-ctx" :namespace "carved" :kinds ("resourcequota" "limitrange")))"#;
 
 fn spec(fixtures: &str, steps: &str) -> VisitaSpec {
     load_one::<VisitaSpec>(&format!(
@@ -776,7 +777,15 @@ fn tier_guard_refuses_a_class_the_target_does_not_allow_naming_target_tier_and_c
 #[test]
 fn a_raw_context_outside_the_registry_keeps_working_unguarded() {
     let cfg = config(REGISTRY);
-    let s = spec(&pause("plain").replace("lab-ctx", "other-ctx"), "");
+    let mut s = spec(&pause("plain").replace("lab-ctx", "other-ctx"), "");
+    s.natural_state.push(Selection {
+        context: "other-ctx".into(),
+        namespace: "argocd".into(),
+        kinds: vec!["applications.argoproj.io".into()],
+        names: Vec::new(),
+        selector: None,
+        keep_status: Vec::new(),
+    });
     let l = prepare(
         s,
         &cfg,

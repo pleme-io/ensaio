@@ -88,6 +88,8 @@ pub struct VisitaReport {
     pub receipt: CertificationReceipt,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulation: Option<super::simulation::SimulationRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_waiver: Option<String>,
 }
 
 impl VisitaReport {
@@ -524,6 +526,7 @@ pub fn run(spec: &VisitaSpec, env: &OperatorEnvironment<'_>) -> Result<VisitaRep
         results,
         receipt,
         simulation: super::simulation::record(spec),
+        coverage_waiver: spec.coverage_waiver.clone(),
     };
     let _ = ev.write(
         "report.json",
@@ -716,6 +719,9 @@ fn summary(r: &VisitaReport) -> String {
         r.restore.allowed,
         r.restore_attempts
     );
+    if let Some(w) = &r.coverage_waiver {
+        let _ = writeln!(s, "- **coverage waived:** {w}\n");
+    }
     if let Some(a) = &r.aborted {
         let _ = writeln!(s, "- **aborted:** {a}\n");
     }

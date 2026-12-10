@@ -225,6 +225,10 @@ pub fn prepare(
             .collect::<Vec<_>>()
             .join("\n"));
     }
+    let uncovered = super::coverage::gate(&spec, &cfg.coverage);
+    if !uncovered.is_empty() {
+        return Err(uncovered.join("\n"));
+    }
     let target = spec
         .target
         .as_ref()

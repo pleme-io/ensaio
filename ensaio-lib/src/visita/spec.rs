@@ -98,6 +98,8 @@ pub struct VisitaSpec {
     pub not_a_simulation: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rungs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_waiver: Option<String>,
 }
 
 /// A set of objects that make up part of the natural state.

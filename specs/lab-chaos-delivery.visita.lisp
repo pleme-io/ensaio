@@ -4,7 +4,9 @@
   :claim "Under a seeded schedule of pod kills, network delay and fsync faults, every acked record reaches every sink: nothing is lost and at most a bounded number is delivered twice."
   :natural-state ((:namespace "default" :kinds ("namespaces") :selector "ensaio.pleme.io/run")
                   (:namespace "default" :kinds ("nodepools.karpenter.sh") :selector "ensaio.pleme.io/run")
-                  (:namespace "default" :kinds ("nodes") :selector "lab.example/pool")
+                  (:namespace "default" :kinds ("nodes" "nodeclaims.karpenter.sh") :selector "lab.example/pool")
+                  (:namespace "lab" :kinds ("resourcequotas" "networkpolicies.networking.k8s.io" "deployments.apps"
+                                            "podchaos.chaos-mesh.org" "networkchaos.chaos-mesh.org" "iochaos.chaos-mesh.org"))
                   (:namespace "default" :kinds ("customresourcedefinitions") :selector "ensaio.pleme.io/run"))
   :fixtures ((:name "space" :effect create :cleanup own-inverse
               :action (:carve-namespace (:name "lab"

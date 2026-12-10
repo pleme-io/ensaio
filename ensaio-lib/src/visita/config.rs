@@ -196,6 +196,18 @@ impl Default for SimulationPolicy {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
+pub struct CoveragePolicy {
+    pub enabled: bool,
+}
+
+impl Default for CoveragePolicy {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Hazard {
     pub id: String,
     pub enabled: bool,
@@ -243,6 +255,7 @@ pub struct VisitaConfig {
     pub operator: Option<String>,
     pub simulation: SimulationPolicy,
     pub hazards: Vec<Hazard>,
+    pub coverage: CoveragePolicy,
 }
 
 pub const APP: &str = "visita";

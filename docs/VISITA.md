@@ -321,6 +321,51 @@ run restored.
 | `qual-carve-guard-refused` | refused at validate (negative control) | production target: `carve-node` not allowed; `carve-namespace` outside a window |
 | `qual-carve-reap` | reap: held | run with `--lease-ttl 30s` killed (`kill -9`) mid-wait with the namespace carved; `reap` before expiry found nothing, `--run` as another operator was refused, after expiry it deleted the namespace and the lease and judged the diff held |
 
+### Restore coverage (load-rejected)
+
+The restore diff sees only what `:natural-state` selects. A kind a fixture
+creates outside every selection can be left behind and still read as restored.
+So at load (`validate` and `run`) each fixture's footprint is computed
+(`visita::coverage::footprints`), and the spec is refused while one kind of it
+has no selection that reaches it: the same context, a matching kind
+(`pvc`, `persistentvolumeclaim` and `persistentvolumeclaims` all match;
+a group, when given, must be the kind's), the fixture's namespace for a
+namespaced kind, and `:names` / `:selector` that admit the object.
+
+| fixture | creates / causes / changes |
+|---|---|
+| `carve-namespace` | namespaces; resourcequotas with `:quota`; limitranges with `:limit-default*` |
+| `fence`, `partition` | networkpolicies.networking.k8s.io in the namespace (and the peer namespace) |
+| `carve-nodepool` | nodepools.karpenter.sh; causes nodeclaims.karpenter.sh and nodes (labelled `:label-key`, `karpenter.sh/nodepool`); deployments.apps with `:warm-up` |
+| `carve-node` | changes nodes |
+| `apply-manifest` | every kind in the manifest; a claim without `storageClassName: ""` or `volumeName` causes persistentvolumes; a StatefulSet's `volumeClaimTemplates` cause persistentvolumeclaims (and persistentvolumes) |
+| `chaos-engine` | namespaces, customresourcedefinitions, every kind in `:manifest` |
+| chaos fixtures | their `*chaos.chaos-mesh.org` object in the scope namespace |
+| `annotate`, `patch`, `resize-pod`, `argocd-pause` | change their object |
+
+A kind is required by what the diff can observe, not by what a namespace
+deletion should take with it. A namespaced kind in a carved namespace is still
+required: a namespace stuck in `Terminating` keeps its objects, and only a
+selection on that kind lists them. A caused object is required when no owner
+reference collects it (volumes, a StatefulSet's claims, nodes and nodeclaims);
+pods, replicasets and endpoints go with their owner and are not. A caused
+object carries no name or label the spec can know (a provisioned volume has no
+labels), so a selection over it with `:names` or `:selector` does not count.
+
+| Refused | Fix |
+|---|---|
+| fixture `x` creates *kind* in *ctx/ns*, which no :natural-state selection captures | add `(:namespace "ns" :kinds ("kind"))` |
+| fixture `x` causes (provisioned for PersistentVolumeClaim/*n*) persistentvolumes | select `persistentvolumes` with no `:selector`, or give the claim `storageClassName: ""` |
+| ... the selection over it excludes it by :names or :selector | widen the selection, or match the labels the fixture writes (`ensaio.pleme.io/run`, the pool label) |
+| `:coverage-waiver needs a reason` | give the reason |
+
+Off: `coverage.enabled: false` in the config, or `:coverage-waiver "<why>"` on
+one spec; `report.json` and `summary.md` carry the reason. Coverage makes a
+leftover visible as an `extra`; it does not give the diff a denominator. A
+natural state that is empty before the trial still judges `Vacuous`, so keep
+an anchor that exists before it (the `default` namespace in the `qual-carve-*`
+specs). Tests: `ensaio-lib/tests/visita_coverage_test.rs`.
+
 ## Simulating a live system: `:simulates` (load-rejected)
 
 A repro's numbers transfer only at the subject's live versions and size. A spec

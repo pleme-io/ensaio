@@ -33,6 +33,7 @@ pub mod chaos;
 pub mod cli;
 pub mod command;
 pub mod config;
+pub mod coverage;
 pub mod env;
 pub mod faults;
 pub mod guard;
