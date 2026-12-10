@@ -203,6 +203,25 @@ pub async fn connect(context: Option<&str>, allow_foreign: bool) -> anyhow::Resu
     Ok(kube::Client::try_from(config)?)
 }
 
+/// The scenario a run names: the one called `name`, or the first when no name is given.
+///
+/// # Errors
+///
+/// No scenario at all, or none called `name` (the error lists the names there are).
+pub fn pick_scenario(specs: Vec<EnsaioSpec>, name: Option<&str>) -> Result<EnsaioSpec, String> {
+    let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
+    match name {
+        None => specs
+            .into_iter()
+            .next()
+            .ok_or_else(|| "no scenario".to_string()),
+        Some(n) => specs
+            .into_iter()
+            .find(|s| s.name == n)
+            .ok_or_else(|| format!("no scenario {n}; scenarios: {}", names.join(", "))),
+    }
+}
+
 #[derive(Subcommand)]
 pub enum CoreCommand {
     /// Compile a `.ensaio.lisp` file and report every declared scenario.
@@ -225,8 +244,11 @@ pub enum CoreCommand {
     /// namespace so same-namespace reach + default-allow apply).
     /// Exit: 0 = Certified, 1 = NotCertified, 2 = Inconclusive.
     Certify {
-        /// Path to a `.ensaio.lisp` file (its first scenario is run).
+        /// Path to a `.ensaio.lisp` file.
         path: std::path::PathBuf,
+        /// Name of the scenario to run; empty runs the file's first.
+        #[arg(long)]
+        scenario: Option<String>,
         /// Namespace the probe Jobs are created in (also the env under
         /// test). Overridden per-assertion by `probe_namespace` when set.
         #[arg(long, env = "ENSAIO_CERTIFY_NAMESPACE")]
@@ -298,16 +320,14 @@ pub async fn run_core(
         }
         CoreCommand::Certify {
             path,
+            scenario,
             namespace,
             preconditions,
             known_gaps,
         } => {
             let src = std::fs::read_to_string(&path)?;
-            let specs = load_all::<EnsaioSpec>(&src)?;
-            let spec = specs
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("no scenario in {}", path.display()))?;
+            let spec = pick_scenario(load_all::<EnsaioSpec>(&src)?, scenario.as_deref())
+                .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
             let client = connect(context, allow_foreign_cluster).await?;
             let env = crate::k8s_env::K8sEnvironment::new(client, namespace);
             // `apply` runs provision/wire/assert/teardown; a `:systems ()`
