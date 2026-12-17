@@ -1521,9 +1521,10 @@ impl<'a> OperatorEnvironment<'a> {
                 await_available,
                 timeout,
             } => {
-                let objects = super::manifest::source(file.as_deref(), yaml.as_deref())
+                let mut objects = super::manifest::source(file.as_deref(), yaml.as_deref())
                     .and_then(|text| super::manifest::objects(&text, namespace))
                     .map_err(|e| format!("{step}: {e}"))?;
+                super::chaos::label_run(&mut objects, &self.run_id);
                 let timeout = duration(timeout.as_deref(), Duration::from_secs(120))?;
                 self.create_objects(step, context, namespace, &objects, timeout)?;
                 self.await_available(step, context, namespace, await_available, timeout)

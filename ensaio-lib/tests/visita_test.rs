@@ -2561,6 +2561,30 @@ fn an_applied_manifest_is_created_recorded_and_deleted_by_identity() {
 }
 
 #[test]
+fn every_object_an_applied_manifest_creates_carries_the_run_label() {
+    let c = seeded();
+    *c.deletes_ignored.borrow_mut() = true;
+    let s = spec(
+        &manifest_fixture(PROBE_YAML, r#":await-available ("probe")"#),
+        r#"(:place "probe")"#,
+    );
+    let (_r, _d) = run_on(&c, &s);
+    let objects = c.objects.borrow();
+    let made: Vec<_> = objects
+        .iter()
+        .filter(|((_, _, n), _)| n.starts_with("probe"))
+        .collect();
+    assert_eq!(made.len(), 2, "both manifest objects were created");
+    for ((_, kind, name), o) in made {
+        let run = o["metadata"]["labels"]["ensaio.pleme.io/run"].as_str();
+        assert!(
+            run.is_some_and(|r| !r.is_empty()),
+            "{kind}/{name} was created without the run label: {o}"
+        );
+    }
+}
+
+#[test]
 fn an_applied_manifest_naming_any_existing_object_is_refused_before_any_write() {
     let c = seeded();
     let both = format!(
