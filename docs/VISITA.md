@@ -15,6 +15,7 @@ ensaio visita judge-rollout <samples.jsonl> [--baseline name=gen] [--expect-imag
 ensaio visita plan-delta <trunk-plan.json> <branch-plan.json> --expect 'address#/json/pointer'…
 ensaio visita validate|snapshot|diff|run <spec> --target <name>… [--config f.yaml]… [--operator id] [--lease-ttl 2h] [--lease-namespace ns] [--lease-enabled false]
 ensaio visita reap --target <name> | --context <ctx> [--run <id>] [--config f.yaml]…
+ensaio visita extend --run <id> | --target <name> | --context <ctx>  --by <duration> | --until <rfc3339> [--allow-node-expiry] [--config f.yaml]…
 ```
 
 ## The loop, and which key carries each move
@@ -196,6 +197,9 @@ lease:
   namespace: visita              # optional; overrides every target's
 windows:
   dir: ~/.local/state/guardrail/windows.d   # default $XDG_STATE_HOME/guardrail/windows.d
+extend:
+  maxTotal: 12h                  # default; latest hold end, measured from the lease's acquireTime
+  poll: 30s                      # default; how often a running :wait re-reads hold.json
 kubectl:
   clientValidation: true         # false adds --validate=false to creates (an apiserver without OpenAPI, e.g. engenho)
 operator: alice                  # default $USER
@@ -258,6 +262,45 @@ releases the lease, and writes `reap-<ts>/restore-diff.json` and `reap.json`
 never touched (`--run` on one is refused). A run with no plan or natural state
 on this machine is reported and its lease left in place. Exit 0 = every reaped
 run restored.
+
+### Extend
+
+`ensaio visita extend --run <id> --by 2h` (or `--until <rfc3339>`; without
+`--run`, the one visita lease this operator holds under `--target`/`--context`)
+moves a held carve's end later. It works on a running run and on a held run
+whose process is gone.
+
+```mermaid
+flowchart LR
+  A[extend] --> R{refusals, before any write}
+  R -->|past extend.maxTotal, not later, not our lease, finished| X[exit 1, typed reason]
+  R -->|a NodeClaim expires first, no --allow-node-expiry| X
+  R -->|a pool budget not nodes 0| X
+  R -->|clear| L[patch lease expiry + deadline]
+  L --> P[patch NodePool expireAfter]
+  P --> H[hold.json]
+  H --> W[running :wait re-reads every extend.poll]
+```
+
+| clock | moved by | observed by |
+|---|---|---|
+| the hold | `<run>/hold.json` (a `:wait` also writes its own end there) | a running `:wait` holds to `max(own end, hold.json)`; its step reads `ok, extended to <t>` |
+| the lease | merge patch of `ensaio.pleme.io/expires` and `ensaio.pleme.io/deadline` | `reap`'s expiry sweep; the running process renews to `max(now + ttl, hold)`, never shorter |
+| new nodes | merge patch of each placed pool's `spec.template.spec.expireAfter` to the minutes left, rounded up | Karpenter, for NodeClaims created after the patch; a `Never` or long-enough pool is not patched |
+
+Existing nodes keep their expiry: a Karpenter v1 NodeClaim's `spec` is
+immutable (`self == oldSelf`) and it expires at `creationTimestamp +
+spec.expireAfter`. An extension past any node's expiry is refused, naming each
+node, pool and expiry, unless `--allow-node-expiry`. The pool patch changes the
+pool hash and drifts existing claims; a pool whose budgets are not all
+`nodes: "0"` is refused for that reason.
+
+`--by` counts from the current end: `hold.json`, else the lease expiry. The cap
+counts from the lease's `acquireTime`. Writes go to `<run>/extend-<ts>/steps.jsonl`
+(`extend:lease`, `extend:nodepool:<name>`, `mutates: true`) and `extend.json`.
+The reaper needs nothing new: it deletes the lease and the pools by their
+recorded uids, which a patch does not change. `--run` reaps at once; the sweep
+waits for the new expiry. Exit 0 = extended, 1 = refused.
 
 ### The carve fixtures
 
@@ -728,6 +771,7 @@ The per-sink report and the verdict are `ledger-<id>.json`.
 | two runs over the same selection at once | run-caught before the first write (the lease list); only-mitigated, since list-then-create is not atomic and two creates in the same instant can both pass |
 | a carve fixture without its own inverse; a NoExecute taint | load-rejected; unrepresentable (carve-node has no effect field) |
 | a dead run left behind | run-caught by `reap` once its lease expires; only-mitigated until the operator runs it |
+| a hold extended past the cap, or past a node's fixed expiry | run-caught by `extend` before any write (typed refusal; `--allow-node-expiry` accepts the node loss by name) |
 | a fault that did not take effect (a pod not replaced, a cut the probe still crosses, a fill `df` does not see, a signal `/proc` does not show, an experiment that never runs, an instance still running, a chaos never injected) | run-caught at placement, which aborts and undoes |
 | adopting a chaos engine someone else installed | run-caught before the snapshot (`*.chaos-mesh.org` CRDs or chaos webhooks present) |
 | a chaos webhook left after the engine's undo | run-caught; a hard undo failure naming each configuration |

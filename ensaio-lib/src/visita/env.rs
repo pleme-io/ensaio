@@ -24,6 +24,7 @@ use crate::interp::EnsaioEnvironment;
 use crate::nervous::PhaseEvent;
 use crate::types::{AssertionKind, AssertionSpec, Presence, SystemSpec, Verdict, WiringSpec};
 
+mod extend;
 mod faults;
 
 /// A pipeline run this trial dispatched, tracked until it is stopped.
@@ -213,6 +214,7 @@ pub struct OperatorEnvironment<'a> {
     fills: RefCell<BTreeMap<String, faults::FillRan>>,
     signals: RefCell<BTreeMap<String, faults::SignalSent>>,
     fis: RefCell<BTreeMap<String, faults::FisRan>>,
+    hold_poll: Duration,
 }
 
 impl<'a> OperatorEnvironment<'a> {
@@ -245,6 +247,7 @@ impl<'a> OperatorEnvironment<'a> {
             fills: RefCell::new(BTreeMap::new()),
             signals: RefCell::new(BTreeMap::new()),
             fis: RefCell::new(BTreeMap::new()),
+            hold_poll: Duration::from_secs(30),
         }
     }
 
@@ -410,7 +413,9 @@ impl<'a> OperatorEnvironment<'a> {
                     namespace: r.namespace.clone(),
                     resource: "leases.coordination.k8s.io".into(),
                     name: r.name.clone(),
-                    patch: req.renew_patch(chrono::Utc::now()).to_string(),
+                    patch: req
+                        .renew_patch(chrono::Utc::now(), self.hold_until())
+                        .to_string(),
                     subresource: None,
                 },
             )

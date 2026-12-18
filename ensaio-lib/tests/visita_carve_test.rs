@@ -6,6 +6,7 @@ use std::time::Duration;
 use ensaio::visita::cli::prepare;
 use ensaio::visita::command::{Evidence, Exec, Operator, Runner};
 use ensaio::visita::config::{FixtureClass, VisitaConfig};
+use ensaio::visita::extend::{self, Ask, ExtendError, Refusal};
 use ensaio::visita::lease::{self, LeaseRequest, RunPlan};
 use ensaio::visita::tier::TierRefusal;
 use ensaio::visita::{OperatorEnvironment, Selection, VisitaSpec, run, snapshot};
@@ -33,12 +34,14 @@ fn kind_of(resource: &str) -> (&'static str, bool) {
         "applications.argoproj.io" => ("Application", false),
         "applicationsets.argoproj.io" => ("ApplicationSet", false),
         "configmap" | "configmaps" => ("ConfigMap", false),
+        "nodepool.v1.karpenter.sh" | "nodepools.karpenter.sh" => ("NodePool", true),
+        "nodeclaims.karpenter.sh" => ("NodeClaim", true),
         other => panic!("fake cluster: unknown resource {other}"),
     }
 }
 
 fn cluster_scoped(kind: &str) -> bool {
-    matches!(kind, "Namespace" | "Node")
+    matches!(kind, "Namespace" | "Node" | "NodePool" | "NodeClaim")
 }
 
 fn merge(target: &mut Value, patch: &Value) {
@@ -701,6 +704,18 @@ fn config_folds_prescribed_defaults_under_the_registry_file() {
 }
 
 #[test]
+fn the_extension_cap_defaults_to_twelve_hours_and_is_configurable() {
+    let c = config(REGISTRY);
+    assert_eq!(c.extend.cap(), Duration::from_secs(12 * 3600));
+    assert_eq!(c.extend.poll_every(), Duration::from_secs(30));
+    let c = config(&format!("{REGISTRY}extend:\n  maxTotal: 6h\n  poll: 5s\n"));
+    assert_eq!(c.extend.cap(), Duration::from_secs(6 * 3600));
+    assert_eq!(c.extend.poll_every(), Duration::from_secs(5));
+    let bad = config(&format!("{REGISTRY}extend:\n  maxTotal: soon\n"));
+    assert!(bad.check().unwrap_err().contains("extend.maxTotal `soon`"));
+}
+
+#[test]
 fn config_refuses_unknown_keys_and_a_production_target_without_a_window() {
     let dir = scratch("cfg3");
     let p = dir.join("v.yaml");
@@ -991,35 +1006,14 @@ fn the_reaper_finishes_a_dead_run_from_its_persisted_plan_and_proves_the_restore
         &format!("{CARVE_NS} {NODE}"),
         r#"(:place "ns") (:place "node")"#,
     );
-    let state = scratch("reap");
-    let run_dir = lease::run_dir(&state, "carve-dead");
-    {
-        let ev = Evidence::open(&run_dir).unwrap();
-        let op = Operator::new(&c, &ev, None);
-        let natural = snapshot::capture(&op, &s.natural_state, "natural-state").unwrap();
-        ev.write("natural-state.json", &serde_json::to_vec(&natural).unwrap())
-            .unwrap();
-        let plan = RunPlan {
-            run: "carve-dead".into(),
-            operator: "alice".into(),
-            target: Some("lab".into()),
-            lease: None,
-            spec: s.clone(),
-            placed: Vec::new(),
-            ledger: Value::Null,
-            finished: false,
-        };
-        let env = OperatorEnvironment::new(Operator::new(&c, &ev, None))
-            .with_run("carve-dead")
-            .with_lease(lease_req(&s, "alice", "carve-dead", Duration::from_secs(1)))
-            .with_plan(run_dir.clone(), plan);
-        env.acquire_lease().unwrap();
-        let placed: Vec<&ensaio::fixture::Fixture> = s.fixtures.iter().collect();
-        for f in &placed {
-            ensaio::EnsaioEnvironment::place_fixture(&env, f).unwrap();
-        }
-        env.track(&placed, false);
-    }
+    let run_dir = held_run(
+        &c,
+        &s,
+        "reap",
+        "carve-dead",
+        Duration::from_secs(1),
+        Value::Null,
+    );
     assert!(c.get("", "Namespace", "carved").is_some());
     let mut l = c.get("lab", "Lease", "visita-carve-dead").unwrap();
     l["metadata"]["annotations"][lease::EXPIRES] = json!("2020-01-01T00:00:00.000000Z");
@@ -1185,4 +1179,371 @@ fn a_target_that_does_not_allow_delete_runner_pod_refuses_the_loss_trials() {
         0,
     )
     .expect("the test-failure trial deletes nothing, so a dispatch-only target runs it");
+}
+
+fn plan_for(s: &VisitaSpec, run: &str, ledger: Value) -> RunPlan {
+    RunPlan {
+        run: run.into(),
+        operator: "alice".into(),
+        target: Some("lab".into()),
+        lease: None,
+        spec: s.clone(),
+        placed: Vec::new(),
+        ledger,
+        finished: false,
+    }
+}
+
+fn held_run(
+    c: &Cluster,
+    s: &VisitaSpec,
+    tag: &str,
+    run: &str,
+    ttl: Duration,
+    ledger: Value,
+) -> PathBuf {
+    let run_dir = lease::run_dir(&scratch(tag), run);
+    let ev = Evidence::open(&run_dir).unwrap();
+    let op = Operator::new(c, &ev, None);
+    let natural = snapshot::capture(&op, &s.natural_state, "natural-state").unwrap();
+    ev.write("natural-state.json", &serde_json::to_vec(&natural).unwrap())
+        .unwrap();
+    let env = OperatorEnvironment::new(Operator::new(c, &ev, None))
+        .with_run(run)
+        .with_lease(lease_req(s, "alice", run, ttl))
+        .with_plan(run_dir.clone(), plan_for(s, run, Value::Null));
+    env.acquire_lease().unwrap();
+    let placed: Vec<&ensaio::fixture::Fixture> = s.fixtures.iter().collect();
+    for f in &placed {
+        ensaio::EnsaioEnvironment::place_fixture(&env, f).unwrap();
+    }
+    env.track(&placed, false);
+    if !ledger.is_null() {
+        let mut plan = lease::read_plan(&run_dir).unwrap();
+        for (k, v) in ledger.as_object().unwrap() {
+            plan.ledger[k] = v.clone();
+        }
+        lease::write_plan(&run_dir, &plan).unwrap();
+    }
+    run_dir
+}
+
+fn extend_run(
+    c: &Cluster,
+    run_dir: &std::path::Path,
+    ask: Ask,
+    cap: Duration,
+    allow_node_expiry: bool,
+) -> Result<extend::ExtendReport, ExtendError> {
+    let plan = lease::read_plan(run_dir).unwrap();
+    let ev = Evidence::open(&run_dir.join("extend")).unwrap();
+    let env = OperatorEnvironment::new(Operator::new(c, &ev, None))
+        .with_run(&plan.run)
+        .with_plan(run_dir.to_path_buf(), plan.clone());
+    env.extend(&plan, ask, cap, allow_node_expiry, "alice")
+}
+
+fn step_lines(dir: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("steps.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn mutation(dir: &std::path::Path, step: &str) -> Value {
+    step_lines(dir)
+        .into_iter()
+        .find(|l| l["step"] == step)
+        .unwrap_or_else(|| panic!("no `{step}` line in {}", dir.display()))
+}
+
+const H: Duration = Duration::from_secs(3600);
+
+#[test]
+fn a_running_wait_holds_until_an_extended_deadline() {
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns") (:wait "300ms")"#);
+    let run_dir = lease::run_dir(&scratch("hold"), "carve-hold");
+    let ev = Evidence::open(&run_dir).unwrap();
+    let env = OperatorEnvironment::new(Operator::new(&c, &ev, None))
+        .with_run("carve-hold")
+        .with_plan(run_dir.clone(), plan_for(&s, "carve-hold", Value::Null))
+        .with_hold_poll(Duration::from_millis(20));
+    let until = chrono::Utc::now() + chrono::Duration::milliseconds(1500);
+    let d = run_dir.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        extend::write_hold(&d, until, "extend").unwrap();
+    });
+    let r = run(&s, &env).unwrap();
+    writer.join().unwrap();
+    assert_eq!(
+        r.receipt.verdict,
+        CertVerdict::Certified,
+        "{:#?}",
+        r.restore
+    );
+    assert!(chrono::Utc::now() >= until);
+    let wait = r.steps.iter().find(|x| x.step == "wait 300ms").unwrap();
+    assert!(
+        wait.outcome.starts_with("ok, extended to"),
+        "{}",
+        wait.outcome
+    );
+}
+
+#[test]
+fn a_renewal_never_moves_the_lease_before_an_extended_deadline() {
+    let s = spec(CARVE_NS, "");
+    let req = lease_req(&s, "alice", "carve-r1", Duration::from_secs(60));
+    let now = chrono::Utc::now();
+    let later = now + chrono::Duration::hours(5);
+    let p = req.renew_patch(now, Some(later));
+    assert_eq!(
+        p["metadata"]["annotations"][lease::EXPIRES],
+        lease::micro(later)
+    );
+    let p = req.renew_patch(now, None);
+    assert_eq!(
+        p["metadata"]["annotations"][lease::EXPIRES],
+        lease::micro(req.expires(now))
+    );
+}
+
+#[test]
+fn extend_renews_the_lease_records_the_write_and_the_run_stays_reapable() {
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(
+        &c,
+        &s,
+        "extend",
+        "carve-ext",
+        Duration::from_secs(600),
+        Value::Null,
+    );
+    let before = lease::expires_at(&c.get("lab", "Lease", "visita-carve-ext").unwrap()).unwrap();
+    let r = extend_run(&c, &run_dir, Ask::By(H), 12 * H, false).unwrap();
+    let live = c.get("lab", "Lease", "visita-carve-ext").unwrap();
+    let after = lease::expires_at(&live).unwrap();
+    assert_eq!(lease::micro(after), r.until);
+    assert!(after >= before + chrono::Duration::hours(1));
+    assert_eq!(live["metadata"]["annotations"][extend::DEADLINE], r.until);
+    assert_eq!(lease::micro(extend::read_hold(&run_dir).unwrap()), r.until);
+    let line = mutation(&run_dir.join("extend"), "extend:lease");
+    assert_eq!(line["mutates"], true);
+    assert_eq!(line["status"], 0);
+    assert!(
+        line["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "patch")
+    );
+
+    let leases: Vec<Value> = c
+        .objects
+        .borrow()
+        .values()
+        .filter(|o| o["kind"] == "Lease")
+        .cloned()
+        .collect();
+    let now = chrono::Utc::now();
+    assert!(
+        ensaio::visita::reap::select(&leases, "alice", None, now)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !ensaio::visita::reap::select(&leases, "alice", None, after + chrono::Duration::seconds(1))
+            .unwrap()
+            .is_empty()
+    );
+    let plan = lease::read_plan(&run_dir).unwrap();
+    let natural: snapshot::NaturalState =
+        serde_json::from_slice(&std::fs::read(run_dir.join("natural-state.json")).unwrap())
+            .unwrap();
+    let ev = Evidence::open(&run_dir.join("reap")).unwrap();
+    let env = OperatorEnvironment::new(Operator::new(&c, &ev, None))
+        .with_plan(run_dir.clone(), plan.clone());
+    let report = ensaio::visita::reap::reap(&env, &plan, &natural).unwrap();
+    assert_eq!(report.verdict.tag(), "held", "{report:#?}");
+    assert_eq!(c.count("Lease"), 0);
+    assert!(c.get("", "Namespace", "carved").is_none());
+}
+
+#[test]
+fn an_extension_past_the_cap_or_not_later_is_refused_before_any_write() {
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(
+        &c,
+        &s,
+        "cap",
+        "carve-cap",
+        Duration::from_secs(600),
+        Value::Null,
+    );
+    let lease_before = c.get("lab", "Lease", "visita-carve-cap").unwrap();
+    let writes = c.writes();
+    match extend_run(&c, &run_dir, Ask::By(2 * H), H, false) {
+        Err(ExtendError::Refused(Refusal::PastCap { cap, .. })) => assert_eq!(cap, "1h"),
+        other => panic!("{other:?}"),
+    }
+    let past = chrono::Utc::now() - chrono::Duration::minutes(1);
+    assert!(matches!(
+        extend_run(&c, &run_dir, Ask::Until(past), 12 * H, false),
+        Err(ExtendError::Refused(Refusal::NotLater { .. }))
+    ));
+    assert_eq!(c.writes(), writes);
+    assert_eq!(
+        c.get("lab", "Lease", "visita-carve-cap").unwrap(),
+        lease_before
+    );
+    assert!(extend::read_hold(&run_dir).is_none());
+    assert!(
+        step_lines(&run_dir.join("extend"))
+            .iter()
+            .all(|l| l["mutates"] != true)
+    );
+}
+
+fn pool(c: &Cluster, name: &str, expire_after: &str, budget: &str) {
+    c.put(
+        "",
+        json!({"apiVersion": "karpenter.sh/v1", "kind": "NodePool", "metadata": {"name": name},
+               "spec": {"template": {"spec": {"expireAfter": expire_after}},
+                        "disruption": {"budgets": [{"nodes": budget}]}}}),
+    );
+}
+
+fn claim(c: &Cluster, name: &str, pool: &str, node: &str, age_h: i64, expire_after: &str) {
+    let born = chrono::Utc::now() - chrono::Duration::hours(age_h);
+    c.put(
+        "",
+        json!({"apiVersion": "karpenter.sh/v1", "kind": "NodeClaim",
+               "metadata": {"name": name, "labels": {extend::NODEPOOL_LABEL: pool},
+                            "creationTimestamp": born.to_rfc3339()},
+               "spec": {"expireAfter": expire_after},
+               "status": {"nodeName": node}}),
+    );
+}
+
+fn pools_ledger(names: &[&str]) -> Value {
+    let m: serde_json::Map<String, Value> = names
+        .iter()
+        .map(|n| {
+            (
+                format!("place:{n}"),
+                json!({"context": "lab-ctx", "name": n, "timeout": {"secs": 1, "nanos": 0}}),
+            )
+        })
+        .collect();
+    json!({"nodepools": m})
+}
+
+#[test]
+fn extend_patches_nodepool_expire_after_and_names_nodes_that_expire_first() {
+    let c = seeded();
+    pool(&c, "bench-sut", "3h", "0");
+    pool(&c, "bench-forever", "Never", "0");
+    claim(&c, "bench-sut-a", "bench-sut", "ip-10-0-0-1", 2, "3h");
+    claim(
+        &c,
+        "bench-forever-a",
+        "bench-forever",
+        "ip-10-0-0-2",
+        2,
+        "Never",
+    );
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(
+        &c,
+        &s,
+        "pool",
+        "carve-pool",
+        Duration::from_secs(600),
+        pools_ledger(&["bench-sut", "bench-forever", "bench-gone"]),
+    );
+    let until = chrono::Utc::now() + chrono::Duration::hours(4);
+    let writes = c.writes();
+    let refusal = extend_run(&c, &run_dir, Ask::Until(until), 12 * H, false).unwrap_err();
+    match &refusal {
+        ExtendError::Refused(Refusal::NodesExpireFirst { nodes, .. }) => {
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(nodes[0].node, "ip-10-0-0-1");
+            assert_eq!(nodes[0].pool, "bench-sut");
+            assert!(nodes[0].expires.is_some());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(refusal.to_string().contains("ip-10-0-0-1"));
+    assert_eq!(c.writes(), writes);
+    assert_eq!(
+        c.get("", "NodePool", "bench-sut").unwrap()["spec"]["template"]["spec"]["expireAfter"],
+        "3h"
+    );
+
+    let r = extend_run(&c, &run_dir, Ask::Until(until), 12 * H, true).unwrap();
+    let v = c.get("", "NodePool", "bench-sut").unwrap()["spec"]["template"]["spec"]["expireAfter"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mins: u64 = v.strip_suffix('m').unwrap().parse().unwrap();
+    assert!((239..=241).contains(&mins), "{v}");
+    assert_eq!(
+        c.get("", "NodePool", "bench-forever").unwrap()["spec"]["template"]["spec"]["expireAfter"],
+        "Never"
+    );
+    assert_eq!(r.pools.len(), 2);
+    assert!(r.nodes.iter().any(|n| n.node == "ip-10-0-0-1"));
+    let line = mutation(&run_dir.join("extend"), "extend:nodepool:bench-sut");
+    assert_eq!(line["mutates"], true);
+    assert_eq!(line["status"], 0);
+    assert!(
+        step_lines(&run_dir.join("extend"))
+            .iter()
+            .all(|l| l["step"] != "extend:nodepool:bench-forever")
+    );
+}
+
+#[test]
+fn extend_refuses_a_pool_whose_budget_would_let_drift_replace_its_nodes() {
+    let c = seeded();
+    pool(&c, "bench-open", "3h", "10%");
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(
+        &c,
+        &s,
+        "budget",
+        "carve-budget",
+        Duration::from_secs(600),
+        pools_ledger(&["bench-open"]),
+    );
+    let writes = c.writes();
+    assert!(matches!(
+        extend_run(&c, &run_dir, Ask::By(4 * H), 12 * H, true),
+        Err(ExtendError::Refused(Refusal::PoolDisruptable { .. }))
+    ));
+    assert_eq!(c.writes(), writes);
+}
+
+#[test]
+fn extend_picks_the_one_lease_this_operator_holds() {
+    let s = spec(CARVE_NS, "");
+    let now = chrono::Utc::now();
+    let mine = lease_req(&s, "alice", "r1", Duration::from_secs(60)).object(now);
+    let theirs = lease_req(&s, "bob", "r2", Duration::from_secs(60)).object(now);
+    assert_eq!(
+        extend::pick_run(&[mine.clone(), theirs.clone()], "alice", None).unwrap(),
+        "r1"
+    );
+    let second = lease_req(&s, "alice", "r3", Duration::from_secs(60)).object(now);
+    assert!(
+        extend::pick_run(&[mine, second], "alice", None)
+            .unwrap_err()
+            .contains("pass --run")
+    );
+    assert!(extend::pick_run(&[theirs], "alice", None).is_err());
 }

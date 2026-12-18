@@ -127,9 +127,10 @@ impl LeaseRequest {
     }
 
     #[must_use]
-    pub fn renew_patch(&self, now: DateTime<Utc>) -> Value {
+    pub fn renew_patch(&self, now: DateTime<Utc>, floor: Option<DateTime<Utc>>) -> Value {
+        let until = floor.map_or(self.expires(now), |f| f.max(self.expires(now)));
         json!({
-            "metadata": {"annotations": {EXPIRES: micro(self.expires(now))}},
+            "metadata": {"annotations": {EXPIRES: micro(until)}},
             "spec": {"renewTime": micro(now)},
         })
     }

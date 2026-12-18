@@ -214,8 +214,13 @@ pub fn run(spec: &VisitaSpec, env: &OperatorEnvironment<'_>) -> Result<VisitaRep
             },
             Step::Wait(d) => {
                 let dur = humantime::parse_duration(d).unwrap_or_default();
-                match env.pause(dur) {
-                    Ok(()) => (format!("wait {d}"), "ok".into()),
+                let own = chrono::Utc::now() + chrono::Duration::from_std(dur).unwrap_or_default();
+                match env.hold(dur) {
+                    Ok(end) if end > own + chrono::Duration::seconds(1) => (
+                        format!("wait {d}"),
+                        format!("ok, extended to {}", super::lease::micro(end)),
+                    ),
+                    Ok(_) => (format!("wait {d}"), "ok".into()),
                     Err(why) => {
                         aborted = Some(why.clone());
                         (format!("wait {d}"), why)

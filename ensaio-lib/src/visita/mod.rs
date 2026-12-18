@@ -35,6 +35,7 @@ pub mod command;
 pub mod config;
 pub mod coverage;
 pub mod env;
+pub mod extend;
 pub mod faults;
 pub mod guard;
 pub mod judge;

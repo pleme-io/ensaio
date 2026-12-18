@@ -232,6 +232,34 @@ impl Default for Hazard {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
+pub struct ExtendPolicy {
+    pub max_total: String,
+    pub poll: String,
+}
+
+impl Default for ExtendPolicy {
+    fn default() -> Self {
+        Self {
+            max_total: "12h".into(),
+            poll: "30s".into(),
+        }
+    }
+}
+
+impl ExtendPolicy {
+    #[must_use]
+    pub fn cap(&self) -> std::time::Duration {
+        humantime::parse_duration(&self.max_total).unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn poll_every(&self) -> std::time::Duration {
+        humantime::parse_duration(&self.poll).unwrap_or(std::time::Duration::from_secs(30))
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Kubectl {
     pub client_validation: bool,
 }
@@ -256,6 +284,7 @@ pub struct VisitaConfig {
     pub simulation: SimulationPolicy,
     pub hazards: Vec<Hazard>,
     pub coverage: CoveragePolicy,
+    pub extend: ExtendPolicy,
 }
 
 pub const APP: &str = "visita";
@@ -333,6 +362,14 @@ impl VisitaConfig {
         }
         if self.lease.enabled && humantime::parse_duration(&self.lease.ttl).is_err() {
             errs.push(format!("lease.ttl `{}` is not a duration", self.lease.ttl));
+        }
+        for (k, v) in [
+            ("extend.maxTotal", &self.extend.max_total),
+            ("extend.poll", &self.extend.poll),
+        ] {
+            if humantime::parse_duration(v).is_err() {
+                errs.push(format!("{k} `{v}` is not a duration"));
+            }
         }
         if self.simulation.enabled && humantime::parse_duration(&self.simulation.max_age).is_err() {
             errs.push(format!(

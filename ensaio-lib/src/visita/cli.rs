@@ -131,6 +131,33 @@ pub enum VisitaCommand {
         #[arg(long)]
         kubeconfig: Option<PathBuf>,
     },
+    #[command(
+        about = "Move a held carve's end later: the running wait, the lease expiry and every placed NodePool's expireAfter, under extend.maxTotal from the run start. Refused, before any write, past the cap or when a node expires first (unless --allow-node-expiry). Exit 0 = extended, 1 = refused"
+    )]
+    Extend {
+        #[arg(long = "run")]
+        run: Option<String>,
+        #[arg(
+            long = "by",
+            conflicts_with = "until",
+            required_unless_present = "until"
+        )]
+        by: Option<String>,
+        #[arg(long = "until")]
+        until: Option<String>,
+        #[arg(long = "allow-node-expiry")]
+        allow_node_expiry: bool,
+        #[arg(long = "target", conflicts_with = "context")]
+        target: Option<String>,
+        #[arg(long = "context")]
+        context: Option<String>,
+        #[command(flatten)]
+        config: shikumi::cli::ConfigArgs,
+        #[command(flatten)]
+        flags: VisitaFlags,
+        #[arg(long)]
+        kubeconfig: Option<PathBuf>,
+    },
 }
 
 pub struct Loaded {
@@ -411,7 +438,8 @@ pub fn dispatch(cmd: VisitaCommand) -> anyhow::Result<i32> {
                 .with_client_validation(loaded.config.kubectl.client_validation);
             let mut env = OperatorEnvironment::new(op)
                 .with_run(&run_id)
-                .with_aws(loaded.config.aws_access());
+                .with_aws(loaded.config.aws_access())
+                .with_hold_poll(loaded.config.extend.poll_every());
             if let Some((name, t)) = &loaded.target {
                 let cfg = &loaded.config;
                 let operator = cfg.operator_id();
@@ -480,20 +508,40 @@ pub fn dispatch(cmd: VisitaCommand) -> anyhow::Result<i32> {
             &flags,
             kubeconfig.as_ref(),
         ),
+        VisitaCommand::Extend {
+            run,
+            by,
+            until,
+            allow_node_expiry,
+            target,
+            context,
+            config,
+            flags,
+            kubeconfig,
+        } => extend(
+            &runner,
+            &ExtendArgs {
+                run,
+                by,
+                until,
+                allow_node_expiry,
+                target,
+                context,
+            },
+            &config,
+            &flags,
+            kubeconfig.as_ref(),
+        ),
     }
 }
 
-fn reap(
-    runner: &ProcessRunner,
+fn lease_site(
+    cfg: &VisitaConfig,
     target: Option<&str>,
     context: Option<&str>,
-    run: Option<&str>,
-    config: &shikumi::cli::ConfigArgs,
-    flags: &VisitaFlags,
-    kubeconfig: Option<&PathBuf>,
-) -> anyhow::Result<i32> {
-    let cfg = VisitaConfig::resolve(config, flags).map_err(|e| anyhow::anyhow!(e))?;
-    let (ctx, ns) = match (target, context) {
+    verb: &str,
+) -> anyhow::Result<(String, String)> {
+    Ok(match (target, context) {
         (Some(t), _) => {
             let e = cfg.targets.get(t).ok_or_else(|| {
                 anyhow::anyhow!("--target `{t}` is not in the visita target registry")
@@ -510,8 +558,99 @@ fn reap(
                     .unwrap_or_else(|| "default".into()),
             ),
         },
-        (None, None) => anyhow::bail!("reap needs --target <name> or --context <ctx>"),
+        (None, None) => anyhow::bail!("{verb} needs --target <name> or --context <ctx>"),
+    })
+}
+
+struct ExtendArgs {
+    run: Option<String>,
+    by: Option<String>,
+    until: Option<String>,
+    allow_node_expiry: bool,
+    target: Option<String>,
+    context: Option<String>,
+}
+
+fn extend(
+    runner: &ProcessRunner,
+    a: &ExtendArgs,
+    config: &shikumi::cli::ConfigArgs,
+    flags: &VisitaFlags,
+    kubeconfig: Option<&PathBuf>,
+) -> anyhow::Result<i32> {
+    let cfg = VisitaConfig::resolve(config, flags).map_err(|e| anyhow::anyhow!(e))?;
+    cfg.check().map_err(|e| anyhow::anyhow!(e))?;
+    let ask = match (&a.by, &a.until) {
+        (Some(b), _) => super::extend::Ask::By(humantime::parse_duration(b)?),
+        (None, Some(u)) => super::extend::Ask::Until(
+            chrono::DateTime::parse_from_rfc3339(u)
+                .map_err(|e| anyhow::anyhow!("--until `{u}`: {e}"))?
+                .with_timezone(&chrono::Utc),
+        ),
+        (None, None) => anyhow::bail!("extend needs --by <duration> or --until <rfc3339>"),
     };
+    let operator = cfg.operator_id();
+    let state = super::config::state_home();
+    let run = match &a.run {
+        Some(r) => r.clone(),
+        None => {
+            let (ctx, ns) = lease_site(
+                &cfg,
+                a.target.as_deref(),
+                a.context.as_deref(),
+                "extend without --run",
+            )?;
+            let scratch = state
+                .join("ensaio/visita/extend")
+                .join(chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string());
+            let ev = Evidence::open(&scratch)?;
+            let lister = OperatorEnvironment::new(Operator::new(runner, &ev, kubeconfig.cloned()));
+            let leases = lister.leases(&ctx, &ns).map_err(|e| anyhow::anyhow!(e))?;
+            super::extend::pick_run(&leases, &operator, None).map_err(|e| anyhow::anyhow!(e))?
+        }
+    };
+    let dir = super::lease::run_dir(&state, &run);
+    let plan = super::lease::read_plan(&dir).map_err(|e| anyhow::anyhow!(e))?;
+    let ev_dir = dir.join(format!(
+        "extend-{}",
+        chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+    ));
+    let ev = Evidence::open(&ev_dir)?;
+    let env = OperatorEnvironment::new(Operator::new(runner, &ev, kubeconfig.cloned()))
+        .with_run(&plan.run)
+        .with_plan(dir.clone(), plan.clone());
+    match env.extend(&plan, ask, cfg.extend.cap(), a.allow_node_expiry, &operator) {
+        Ok(r) => {
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            println!(
+                "{}: held until {} (was {}); existing nodes keep the expiry they were created with",
+                r.run, r.until, r.from
+            );
+            eprintln!("evidence: {}", ev_dir.display());
+            Ok(0)
+        }
+        Err(super::extend::ExtendError::Refused(why)) => {
+            println!("{}", serde_json::to_string_pretty(&why)?);
+            eprintln!("{why}");
+            Ok(1)
+        }
+        Err(super::extend::ExtendError::Failed(e)) => {
+            Err(anyhow::anyhow!("{run}: {e}; evidence {}", ev_dir.display()))
+        }
+    }
+}
+
+fn reap(
+    runner: &ProcessRunner,
+    target: Option<&str>,
+    context: Option<&str>,
+    run: Option<&str>,
+    config: &shikumi::cli::ConfigArgs,
+    flags: &VisitaFlags,
+    kubeconfig: Option<&PathBuf>,
+) -> anyhow::Result<i32> {
+    let cfg = VisitaConfig::resolve(config, flags).map_err(|e| anyhow::anyhow!(e))?;
+    let (ctx, ns) = lease_site(&cfg, target, context, "reap")?;
     let operator = cfg.operator_id();
     let state = super::config::state_home();
     let scratch = state

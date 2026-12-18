@@ -1,0 +1,262 @@
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+
+use super::{OperatorEnvironment, list_items};
+use crate::visita::command::{Verb, now};
+use crate::visita::extend::{
+    self, Ask, ExtendError, ExtendReport, NODECLAIM_RESOURCE, NODEPOOL_LABEL, NodeExpiry,
+    PoolExtended, Refusal,
+};
+use crate::visita::lease::{self, RunPlan, micro};
+use crate::visita::manifest::ObjectRef;
+
+struct LivePool {
+    context: String,
+    name: String,
+    current: Option<Duration>,
+    raw: String,
+}
+
+impl OperatorEnvironment<'_> {
+    #[must_use]
+    pub fn with_hold_poll(mut self, poll: Duration) -> Self {
+        self.hold_poll = poll.max(Duration::from_millis(10));
+        self
+    }
+
+    pub(super) fn hold_dir(&self) -> Option<std::path::PathBuf> {
+        self.plan.borrow().as_ref().map(|(d, _)| d.clone())
+    }
+
+    pub(super) fn hold_until(&self) -> Option<DateTime<Utc>> {
+        self.hold_dir().and_then(|d| extend::read_hold(&d))
+    }
+
+    pub fn hold(&self, d: Duration) -> Result<DateTime<Utc>, String> {
+        let own = Utc::now() + chrono::Duration::from_std(d).map_err(|e| e.to_string())?;
+        if let Some(dir) = self.hold_dir()
+            && extend::read_hold(&dir).is_none_or(|h| h < own)
+            && let Err(e) = extend::write_hold(&dir, own, "wait")
+        {
+            self.op
+                .evidence()
+                .note(&serde_json::json!({"at": now(), "hold": "unwritten", "error": e}));
+        }
+        loop {
+            self.tick();
+            if let Some(why) = self.guard_tripped() {
+                return Err(why);
+            }
+            let end = self.hold_until().map_or(own, |h| h.max(own));
+            let left = (end - Utc::now()).to_std().unwrap_or_default();
+            if left.is_zero() {
+                return Ok(end);
+            }
+            self.sleep_slice(left, Instant::now() + left.min(self.hold_poll));
+        }
+    }
+
+    fn live_pools(&self, plan: &RunPlan) -> Result<Vec<(LivePool, Value)>, String> {
+        let carved = plan
+            .ledger
+            .get("nodepools")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for entry in carved.values() {
+            let (Some(context), Some(name)) = (
+                entry.get("context").and_then(Value::as_str),
+                entry.get("name").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let o = ObjectRef {
+                api_version: "karpenter.sh/v1".into(),
+                kind: "NodePool".into(),
+                name: name.into(),
+                uid: None,
+            };
+            let Some(live) = self.read_object("extend:nodepool:read", context, "default", &o)?
+            else {
+                continue;
+            };
+            let raw = live
+                .pointer("/spec/template/spec/expireAfter")
+                .and_then(Value::as_str)
+                .unwrap_or("Never")
+                .to_string();
+            out.push((
+                LivePool {
+                    context: context.into(),
+                    name: name.into(),
+                    current: extend::expire_after(&raw)?,
+                    raw,
+                },
+                live,
+            ));
+        }
+        Ok(out)
+    }
+
+    fn pool_nodes(&self, pool: &LivePool) -> Result<Vec<NodeExpiry>, String> {
+        let v = self.op.json(
+            "extend:nodeclaims",
+            &Verb::Get {
+                context: pool.context.clone(),
+                namespace: "default".into(),
+                resources: NODECLAIM_RESOURCE.into(),
+                selector: Some(format!("{NODEPOOL_LABEL}={}", pool.name)),
+            },
+        )?;
+        list_items(&v)
+            .iter()
+            .map(|c| {
+                extend::claim_expiry(c)?;
+                Ok(extend::node_of(c, &pool.name))
+            })
+            .collect()
+    }
+
+    pub fn extend(
+        &self,
+        plan: &RunPlan,
+        ask: Ask,
+        cap: Duration,
+        allow_node_expiry: bool,
+        operator: &str,
+    ) -> Result<ExtendReport, ExtendError> {
+        let refused = |r: Refusal| Err(ExtendError::Refused(r));
+        let Some(r) = &plan.lease else {
+            return refused(Refusal::NoLease {
+                run: plan.run.clone(),
+            });
+        };
+        if plan.finished {
+            return refused(Refusal::Finished {
+                run: plan.run.clone(),
+            });
+        }
+        let dir = self
+            .hold_dir()
+            .ok_or_else(|| ExtendError::Failed("extend needs the run's plan directory".into()))?;
+        let o = ObjectRef {
+            api_version: "coordination.k8s.io/v1".into(),
+            kind: "Lease".into(),
+            name: r.name.clone(),
+            uid: r.uid.clone(),
+        };
+        let live = self
+            .read_object("extend:lease:read", &r.context, &r.namespace, &o)?
+            .ok_or_else(|| {
+                ExtendError::Failed(format!(
+                    "lease `{}` is gone; the run was reaped or released",
+                    r.name
+                ))
+            })?;
+        let holder = lease::holder(&live).unwrap_or_default().to_string();
+        if !o.is(&live) || holder != r.holder || !lease::held_by(&live, operator) {
+            return refused(Refusal::NotHolder {
+                lease: r.name.clone(),
+                holder,
+                operator: operator.into(),
+            });
+        }
+        let at = Utc::now();
+        let started = extend::started(&live).ok_or_else(|| {
+            ExtendError::Failed(format!("lease `{}` has no spec.acquireTime", r.name))
+        })?;
+        let from = extend::current_end(extend::read_hold(&dir), &live, at);
+        let until = extend::deadline(ask, from, started, cap).map_err(ExtendError::Refused)?;
+
+        let pools = self.live_pools(plan)?;
+        for (p, live_pool) in &pools {
+            if extend::needed_expire_after(p.current, until, at).is_some()
+                && !extend::budget_closed(live_pool)
+            {
+                return refused(Refusal::PoolDisruptable {
+                    pool: p.name.clone(),
+                    budgets: live_pool
+                        .pointer("/spec/disruption/budgets")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                });
+            }
+        }
+        let mut nodes = Vec::new();
+        for (p, _) in &pools {
+            nodes.extend(self.pool_nodes(p)?);
+        }
+        let short: Vec<NodeExpiry> = nodes
+            .iter()
+            .filter(|n| {
+                n.expires
+                    .as_deref()
+                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                    .is_some_and(|t| t.with_timezone(&Utc) < until)
+            })
+            .cloned()
+            .collect();
+        if !short.is_empty() && !allow_node_expiry {
+            return refused(Refusal::NodesExpireFirst {
+                deadline: micro(until),
+                nodes: short,
+            });
+        }
+
+        self.act(
+            "extend:lease",
+            &Verb::MergePatch {
+                context: r.context.clone(),
+                namespace: r.namespace.clone(),
+                resource: "leases.coordination.k8s.io".into(),
+                name: r.name.clone(),
+                patch: extend::lease_patch(until, Utc::now()).to_string(),
+                subresource: None,
+            },
+        )?;
+        let mut extended = Vec::new();
+        for (p, _) in &pools {
+            let to = extend::needed_expire_after(p.current, until, at);
+            if let Some(v) = &to {
+                self.act(
+                    &format!("extend:nodepool:{}", p.name),
+                    &Verb::MergePatch {
+                        context: p.context.clone(),
+                        namespace: "default".into(),
+                        resource: extend::NODEPOOL_RESOURCE.into(),
+                        name: p.name.clone(),
+                        patch: extend::expire_after_patch(v).to_string(),
+                        subresource: None,
+                    },
+                )?;
+            }
+            extended.push(PoolExtended {
+                context: p.context.clone(),
+                name: p.name.clone(),
+                from: p.raw.clone(),
+                to,
+            });
+        }
+        extend::write_hold(&dir, until, "extend")?;
+        let report = ExtendReport {
+            run: plan.run.clone(),
+            at: now(),
+            from: micro(from),
+            until: micro(until),
+            lease: r.name.clone(),
+            pools: extended,
+            nodes,
+        };
+        self.op
+            .evidence()
+            .note(&serde_json::json!({"at": now(), "extend": &report}));
+        let _ = self.op.evidence().write(
+            "extend.json",
+            &serde_json::to_vec_pretty(&report).unwrap_or_default(),
+        );
+        Ok(report)
+    }
+}
