@@ -391,11 +391,7 @@ pub fn run(spec: &VisitaSpec, env: &OperatorEnvironment<'_>) -> Result<VisitaRep
     }
 
     // ── prove ──────────────────────────────────────────────────────────
-    let settle = spec
-        .settle
-        .as_deref()
-        .and_then(|s| humantime::parse_duration(s).ok())
-        .unwrap_or(Duration::ZERO);
+    let settle = settle_of(spec);
     let (mut restore, mut attempts) = settle_diff(
         env,
         spec,
@@ -595,7 +591,14 @@ fn cleanup_word(c: &Cleanup) -> &'static str {
     }
 }
 
-fn settle_diff(
+pub(super) fn settle_of(spec: &VisitaSpec) -> Duration {
+    spec.settle
+        .as_deref()
+        .and_then(|s| humantime::parse_duration(s).ok())
+        .unwrap_or(Duration::ZERO)
+}
+
+pub(super) fn settle_diff(
     env: &OperatorEnvironment<'_>,
     spec: &VisitaSpec,
     natural: &NaturalState,
@@ -604,11 +607,12 @@ fn settle_diff(
     held: &[snapshot::ObjectKey],
 ) -> (RestoreDiff, usize) {
     let deadline = Instant::now() + settle;
+    let skip: Vec<snapshot::ObjectKey> = held.iter().cloned().chain(env.own_lease()).collect();
     let mut attempts = 0;
     loop {
         attempts += 1;
         let d = match snapshot::capture(env.operator(), &spec.natural_state, "restore-check") {
-            Ok(live) => snapshot::diff(natural, &snapshot::without(live, held), allow),
+            Ok(live) => snapshot::diff(natural, &snapshot::without(live, &skip), allow),
             // A capture that fails after undo — a name that no longer exists
             // is the usual cause — is reported as that name missing, not as an
             // empty diff.

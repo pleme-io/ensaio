@@ -1547,3 +1547,95 @@ fn extend_picks_the_one_lease_this_operator_holds() {
     );
     assert!(extend::pick_run(&[theirs], "alice", None).is_err());
 }
+
+fn lease_watching_spec() -> VisitaSpec {
+    let natural = NATURAL.replacen(
+        ":natural-state (",
+        r#":natural-state ((:context "lab-ctx" :namespace "lab" :kinds ("leases.coordination.k8s.io"))
+                  "#,
+        1,
+    );
+    load_one::<VisitaSpec>(&format!(
+        r#"(defvisita :name "carve" :claim "c" {natural} :fixtures ({CARVE_NS}) :steps ((:place "ns")))"#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn a_run_whose_natural_state_watches_leases_does_not_count_its_own_lease_as_extra() {
+    let c = seeded();
+    let s = lease_watching_spec();
+    let dir = scratch("lease-own-run");
+    let ev = Evidence::open(&dir).unwrap();
+    let env = OperatorEnvironment::new(Operator::new(&c, &ev, None))
+        .with_run("carve-own")
+        .with_lease(lease_req(
+            &s,
+            "alice",
+            "carve-own",
+            Duration::from_secs(600),
+        ));
+    let r = run(&s, &env).unwrap();
+    assert!(r.restore.extra.is_empty(), "{:#?}", r.restore);
+    assert_eq!(
+        r.receipt.verdict,
+        CertVerdict::Certified,
+        "{:#?}",
+        r.restore
+    );
+    assert_eq!(c.count("Lease"), 0);
+}
+
+#[test]
+fn a_reap_whose_natural_state_watches_leases_does_not_count_its_own_lease_as_extra() {
+    let c = seeded();
+    let s = lease_watching_spec();
+    let run_dir = held_run(
+        &c,
+        &s,
+        "reap-own",
+        "carve-own",
+        Duration::from_secs(1),
+        Value::Null,
+    );
+    let plan = lease::read_plan(&run_dir).unwrap();
+    let natural: snapshot::NaturalState =
+        serde_json::from_slice(&std::fs::read(run_dir.join("natural-state.json")).unwrap())
+            .unwrap();
+    let ev = Evidence::open(&run_dir.join("reap")).unwrap();
+    let env = OperatorEnvironment::new(Operator::new(&c, &ev, None))
+        .with_plan(run_dir.clone(), plan.clone());
+    let report = ensaio::visita::reap::reap(&env, &plan, &natural).unwrap();
+    assert!(report.restore.extra.is_empty(), "{report:#?}");
+    assert_eq!(report.verdict.tag(), "held", "{report:#?}");
+    assert_eq!(c.count("Lease"), 0);
+}
+
+#[test]
+fn negative_control_a_foreign_lease_left_behind_is_still_extra() {
+    let c = seeded();
+    let s = lease_watching_spec();
+    let run_dir = held_run(
+        &c,
+        &s,
+        "reap-foreign",
+        "carve-own",
+        Duration::from_secs(1),
+        Value::Null,
+    );
+    c.put(
+        "lab",
+        lease_req(&s, "bob", "stray", Duration::from_secs(600)).object(chrono::Utc::now()),
+    );
+    let plan = lease::read_plan(&run_dir).unwrap();
+    let natural: snapshot::NaturalState =
+        serde_json::from_slice(&std::fs::read(run_dir.join("natural-state.json")).unwrap())
+            .unwrap();
+    let ev = Evidence::open(&run_dir.join("reap")).unwrap();
+    let env = OperatorEnvironment::new(Operator::new(&c, &ev, None))
+        .with_plan(run_dir.clone(), plan.clone());
+    let report = ensaio::visita::reap::reap(&env, &plan, &natural).unwrap();
+    assert_eq!(report.restore.extra.len(), 1, "{report:#?}");
+    assert!(report.restore.extra[0].to_string().contains("visita-stray"));
+    assert_ne!(report.verdict.tag(), "held");
+}

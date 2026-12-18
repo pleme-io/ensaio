@@ -242,7 +242,9 @@ of the same scope (`ns/<namespace>` for every selection and fixture,
 `visita-<run>`: `holderIdentity: <operator>/<run>`, `leaseDurationSeconds`,
 annotations `ensaio.pleme.io/expires`, `/scope`, `/spec`, `/fixtures`. It is
 renewed while the run waits and polls (every ttl/3) and deleted, uid- and
-holder-matched, after the last undo. `kubectl get leases -A -l
+holder-matched, after the last undo and the restore diff. The lease is held
+through that diff, so `run` and `reap` leave the run's own `visita-<run>` out of
+it; any other Lease a natural state selects is still diffed. `kubectl get leases -A -l
 ensaio.pleme.io/lease=visita` shows who holds what, until when.
 
 The run's plan (spec, placed fixtures, and the ledger of what each one created,
@@ -256,8 +258,8 @@ evidence directory unless `--evidence` is given.
 leases in the lease namespace, picks the expired ones held by this operator (or
 exactly `--run <id>`, expired or not), and for each: replays the persisted undo
 plan (in-order undos in reverse, then after-restore ones), places the spec's
-`:restore` fixtures, re-captures and diffs against the run's natural state,
-releases the lease, and writes `reap-<ts>/restore-diff.json` and `reap.json`
+`:restore` fixtures, re-captures and diffs against the run's natural state
+(retried until `:settle`, as `run` does), releases the lease, and writes `reap-<ts>/restore-diff.json` and `reap.json`
 (the `natural-state-restored` verdict). A lease held by another operator is
 never touched (`--run` on one is refused). A run with no plan or natural state
 on this machine is reported and its lease left in place. Exit 0 = every reaped

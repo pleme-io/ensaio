@@ -475,6 +475,19 @@ impl<'a> OperatorEnvironment<'a> {
     /// Every object the named `:apply-manifest` fixtures created and have
     /// not yet deleted, keyed as the snapshot keys it.
     #[must_use]
+    pub fn own_lease(&self) -> Vec<ObjectKey> {
+        self.lease
+            .borrow()
+            .iter()
+            .map(|(r, _)| ObjectKey {
+                context: r.context.clone(),
+                namespace: r.namespace.clone(),
+                kind: "Lease".into(),
+                name: r.name.clone(),
+            })
+            .collect()
+    }
+
     pub fn held_objects(&self, fixtures: &[&Fixture]) -> Vec<ObjectKey> {
         let created = self.created.borrow();
         fixtures

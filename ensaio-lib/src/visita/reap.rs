@@ -106,14 +106,14 @@ pub fn reap(
             }
         }
     }
-    let restore = match snapshot::capture(env.operator(), &spec.natural_state, "reap-check") {
-        Ok(live) => snapshot::diff(natural, &live, &snapshot::effective_allow(&spec.allow)),
-        Err(e) => RestoreDiff {
-            checked: natural.objects.len(),
-            missing: vec![format!("restore capture failed: {e}")],
-            ..RestoreDiff::default()
-        },
-    };
+    let (restore, _) = super::run::settle_diff(
+        env,
+        spec,
+        natural,
+        &snapshot::effective_allow(&spec.allow),
+        super::run::settle_of(spec),
+        &[],
+    );
     if let Err(e) = env.release_lease() {
         undo_errors.push(format!("lease: {e}"));
     }
