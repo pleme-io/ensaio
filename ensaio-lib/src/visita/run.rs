@@ -143,6 +143,10 @@ pub fn run(spec: &VisitaSpec, env: &OperatorEnvironment<'_>) -> Result<VisitaRep
     env.track(&placed, false);
 
     for (idx, step) in spec.steps.iter().enumerate() {
+        if let Some(why) = env.stopped() {
+            aborted = Some(why);
+            break;
+        }
         let (label, outcome) = match step {
             Step::Place(n) => {
                 // Records that watch this change start BEFORE it is placed —

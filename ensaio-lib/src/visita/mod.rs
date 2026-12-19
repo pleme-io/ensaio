@@ -38,6 +38,7 @@ pub mod env;
 pub mod extend;
 pub mod faults;
 pub mod guard;
+pub mod interrupt;
 pub mod judge;
 pub mod lease;
 pub mod ledger;
@@ -49,6 +50,7 @@ pub mod schedule;
 pub mod simulation;
 pub mod snapshot;
 pub mod spec;
+pub mod stopwindow;
 pub mod tier;
 
 pub use env::OperatorEnvironment;

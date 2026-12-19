@@ -75,6 +75,7 @@ schemars = { version = "0.8" }
 futures = { version = "0.3" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 humantime = { version = "2" }
+cron = { version = "0.17" }
 blake3 = { version = "1" }
 # The in-place pod resize's pure decisions (resizePolicy restart check,
 # QoS-preserving block, subresource body, convergence), shared with breathe —

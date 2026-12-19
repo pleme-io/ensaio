@@ -24,6 +24,58 @@ pub struct Requirement {
     pub values: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Consolidation {
+    #[default]
+    Never,
+    WhenEmpty,
+    WhenEmptyOrUnderutilized,
+}
+
+impl Consolidation {
+    #[must_use]
+    pub fn policy(self) -> &'static str {
+        match self {
+            Self::Never | Self::WhenEmpty => "WhenEmpty",
+            Self::WhenEmptyOrUnderutilized => "WhenEmptyOrUnderutilized",
+        }
+    }
+}
+
+pub const CONSOLIDATE_AFTER: &str = "1m";
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolSizing {
+    pub parallelism: u32,
+    pub cpu_request: String,
+    pub node_cpu: String,
+}
+
+impl PoolSizing {
+    pub fn cpu_limit(&self) -> Result<String, String> {
+        let q = |what: &str, v: &str| {
+            breathe_resize::parse("cpu", v)
+                .ok_or_else(|| format!(":sizing {what} `{v}` is not a cpu quantity"))
+        };
+        if self.parallelism == 0 {
+            return Err(":sizing :parallelism must be at least 1".into());
+        }
+        let req = q(":cpu-request", &self.cpu_request)?;
+        let node = q(":node-cpu", &self.node_cpu)?;
+        if req == 0 || node == 0 {
+            return Err(":sizing :cpu-request and :node-cpu must be above zero".into());
+        }
+        let m = u64::from(self.parallelism) * req + node;
+        Ok(if m % 1000 == 0 {
+            (m / 1000).to_string()
+        } else {
+            format!("{m}m")
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct WarmUp {
     pub namespace: String,
@@ -367,6 +419,9 @@ impl VisitaSpec {
                 warm_up,
                 timeout,
                 requirements,
+                consolidation,
+                consolidate_after,
+                sizing,
                 ..
             } => {
                 require_cleanup(f, "carve-nodepool", &Cleanup::OwnInverse, errs);
@@ -389,11 +444,28 @@ impl VisitaSpec {
                         "fixture `{name}`: carve-nodepool needs :taint-key, :label-key and :label-value"
                     ));
                 }
-                if cpu_limit.is_empty() || memory_limit.is_empty() {
+                if (cpu_limit.is_empty() && sizing.is_none()) || memory_limit.is_empty() {
                     errs.push(format!(
-                        "fixture `{name}`: carve-nodepool needs :cpu-limit and :memory-limit — an unbounded pool can buy without end"
+                        "fixture `{name}`: carve-nodepool needs :cpu-limit (or :sizing) and :memory-limit — an unbounded pool can buy without end"
                     ));
                 }
+                match sizing {
+                    Some(_) if !cpu_limit.is_empty() => errs.push(format!(
+                        "fixture `{name}`: carve-nodepool declares both :cpu-limit and :sizing; the limit has one source"
+                    )),
+                    Some(z) => {
+                        if let Err(e) = z.cpu_limit() {
+                            errs.push(format!("fixture `{name}`: {e}"));
+                        }
+                    }
+                    None => {}
+                }
+                if consolidate_after.is_some() && *consolidation == Consolidation::Never {
+                    errs.push(format!(
+                        "fixture `{name}`: :consolidate-after needs :consolidation when-empty or when-empty-or-underutilized"
+                    ));
+                }
+                check_duration(name, consolidate_after.as_ref(), errs);
                 for r in requirements {
                     if r.key.is_empty()
                         || !["In", "NotIn", "Exists", "DoesNotExist", "Gt", "Lt"]

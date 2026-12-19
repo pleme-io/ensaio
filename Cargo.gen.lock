@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
-  "cargo_lock_sha256": "519d47e0c5876e6421480193f8ed583e6b42048b5a25075edecb3278cde6845a",
+  "cargo_lock_sha256": "4d1921004c70275e6d958bf87ff410a6b00a7f3aef99c9db6aa8f12e34150705",
   "manifest_sha256": {
     "Cargo.toml": "58bd9e2f2e33df14812f09a9568333d6e374ec2fa38d21775fa5ca0b5acd8eb6",
-    "ensaio-lib/Cargo.toml": "8026c198e4baca4557aeda0f525061a8b00574fad7094a16ff653e37425b5aa9",
+    "ensaio-lib/Cargo.toml": "2d55fe9f18ce5886cc5d8316c4b85cda5661c52f6376275bc76b59fac73d6168",
     "ensaio-mcp/Cargo.toml": "aa6add0798a9f5f3ca3a367694c042111758403cad7069939efd79513a9f0146",
     "utsuroi-lifecycle/Cargo.toml": "56a892c927a18fdd02b4dd4c88560a42ca68eb34ba5010576b0b00323413c2f1"
   },
@@ -799,6 +799,56 @@
           "std"
         ]
       },
+      "cron-0.17.0": {
+        "runtime_dependencies": [
+          {
+            "name": "chrono",
+            "package_key": "chrono-0.4.45",
+            "kind": "normal",
+            "features": [
+              "clock"
+            ],
+            "uses_default_features": false,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "once_cell",
+            "package_key": "once_cell-1.21.4",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "phf",
+            "package_key": "phf-0.11.3",
+            "kind": "normal",
+            "features": [
+              "macros"
+            ],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "winnow",
+            "package_key": "winnow-0.7.15",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          }
+        ],
+        "build_dependencies": [],
+        "features": []
+      },
       "crossbeam-utils-0.8.22": {
         "runtime_dependencies": [],
         "build_dependencies": [],
@@ -1370,6 +1420,16 @@
               "derive",
               "env"
             ],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "cron",
+            "package_key": "cron-0.17.0",
+            "kind": "normal",
+            "features": [],
             "uses_default_features": true,
             "optional": false,
             "target": null,
@@ -6155,6 +6215,141 @@
           "default"
         ]
       },
+      "phf-0.11.3": {
+        "runtime_dependencies": [
+          {
+            "name": "phf_macros",
+            "package_key": "phf_macros-0.11.3",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": true,
+            "target": null,
+            "tree": "host"
+          },
+          {
+            "name": "phf_shared",
+            "package_key": "phf_shared-0.11.3",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": false,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          }
+        ],
+        "build_dependencies": [],
+        "features": [
+          "default",
+          "macros",
+          "phf_macros",
+          "std"
+        ]
+      },
+      "phf_generator-0.11.3": {
+        "runtime_dependencies": [
+          {
+            "name": "phf_shared",
+            "package_key": "phf_shared-0.11.3",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": false,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "rand",
+            "package_key": "rand-0.8.8",
+            "kind": "normal",
+            "features": [
+              "small_rng"
+            ],
+            "uses_default_features": false,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          }
+        ],
+        "build_dependencies": [],
+        "features": []
+      },
+      "phf_macros-0.11.3": {
+        "runtime_dependencies": [
+          {
+            "name": "phf_generator",
+            "package_key": "phf_generator-0.11.3",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "phf_shared",
+            "package_key": "phf_shared-0.11.3",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": false,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "proc_macro2",
+            "package_key": "proc-macro2-1.0.107",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "quote",
+            "package_key": "quote-1.0.47",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "syn",
+            "package_key": "syn-2.0.119",
+            "kind": "normal",
+            "features": [
+              "full"
+            ],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          }
+        ],
+        "build_dependencies": [],
+        "features": []
+      },
+      "phf_shared-0.11.3": {
+        "runtime_dependencies": [
+          {
+            "name": "siphasher",
+            "package_key": "siphasher-1.0.5",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          }
+        ],
+        "build_dependencies": [],
+        "features": [
+          "std"
+        ]
+      },
       "pin-project-1.1.13": {
         "runtime_dependencies": [
           {
@@ -6700,7 +6895,30 @@
           "thread_rng"
         ]
       },
+      "rand-0.8.8": {
+        "runtime_dependencies": [
+          {
+            "name": "rand_core",
+            "package_key": "rand_core-0.6.4",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          }
+        ],
+        "build_dependencies": [],
+        "features": [
+          "small_rng"
+        ]
+      },
       "rand_core-0.10.1": {
+        "runtime_dependencies": [],
+        "build_dependencies": [],
+        "features": []
+      },
+      "rand_core-0.6.4": {
         "runtime_dependencies": [],
         "build_dependencies": [],
         "features": []
@@ -8587,6 +8805,14 @@
         ],
         "build_dependencies": [],
         "features": []
+      },
+      "siphasher-1.0.5": {
+        "runtime_dependencies": [],
+        "build_dependencies": [],
+        "features": [
+          "default",
+          "std"
+        ]
       },
       "slab-0.4.12": {
         "runtime_dependencies": [],
@@ -13367,6 +13593,9 @@
     "cpufeatures-0.3.0": {
       "edition": "2024"
     },
+    "cron-0.17.0": {
+      "edition": "2021"
+    },
     "crossbeam-utils-0.8.22": {
       "edition": "2021",
       "build_script": "build.rs"
@@ -13805,6 +14034,25 @@
     "pest_meta-2.8.7": {
       "edition": "2021"
     },
+    "phf-0.11.3": {
+      "edition": "2021"
+    },
+    "phf_generator-0.11.3": {
+      "edition": "2021",
+      "binaries": [
+        {
+          "name": "gen_hash_test",
+          "path": "src/bin/gen_hash_test.rs"
+        }
+      ]
+    },
+    "phf_macros-0.11.3": {
+      "edition": "2021",
+      "proc_macro": true
+    },
+    "phf_shared-0.11.3": {
+      "edition": "2021"
+    },
     "pin-project-1.1.13": {
       "edition": "2021"
     },
@@ -13844,8 +14092,14 @@
     "rand-0.10.2": {
       "edition": "2024"
     },
+    "rand-0.8.8": {
+      "edition": "2018"
+    },
     "rand_core-0.10.1": {
       "edition": "2024"
+    },
+    "rand_core-0.6.4": {
+      "edition": "2018"
     },
     "rand_pcg-0.10.2": {
       "edition": "2024"
@@ -13996,6 +14250,9 @@
     },
     "signal-hook-registry-1.4.8": {
       "edition": "2015"
+    },
+    "siphasher-1.0.5": {
+      "edition": "2018"
     },
     "slab-0.4.12": {
       "edition": "2018"

@@ -215,6 +215,9 @@ pub struct OperatorEnvironment<'a> {
     signals: RefCell<BTreeMap<String, faults::SignalSent>>,
     fis: RefCell<BTreeMap<String, faults::FisRan>>,
     hold_poll: Duration,
+    interrupt: Option<super::interrupt::Interrupt>,
+    lease_lost: RefCell<Option<String>>,
+    stop_windows: Vec<super::stopwindow::StopWindow>,
 }
 
 impl<'a> OperatorEnvironment<'a> {
@@ -248,7 +251,30 @@ impl<'a> OperatorEnvironment<'a> {
             signals: RefCell::new(BTreeMap::new()),
             fis: RefCell::new(BTreeMap::new()),
             hold_poll: Duration::from_secs(30),
+            interrupt: None,
+            lease_lost: RefCell::new(None),
+            stop_windows: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_interrupt(mut self, i: super::interrupt::Interrupt) -> Self {
+        self.interrupt = Some(i);
+        self
+    }
+
+    #[must_use]
+    pub fn with_stop_windows(mut self, w: Vec<super::stopwindow::StopWindow>) -> Self {
+        self.stop_windows = w;
+        self
+    }
+
+    #[must_use]
+    pub fn stopped(&self) -> Option<String> {
+        self.interrupt
+            .as_ref()
+            .and_then(super::interrupt::Interrupt::reason)
+            .or_else(|| self.lease_lost.borrow().clone())
     }
 
     #[must_use]
@@ -405,23 +431,26 @@ impl<'a> OperatorEnvironment<'a> {
         if at.elapsed() < Duration::from_secs((req.ttl_secs / 3).max(1)) {
             return;
         }
-        let ok = self
-            .act(
-                "lease:renew",
-                &Verb::MergePatch {
-                    context: r.context.clone(),
-                    namespace: r.namespace.clone(),
-                    resource: "leases.coordination.k8s.io".into(),
-                    name: r.name.clone(),
-                    patch: req
-                        .renew_patch(chrono::Utc::now(), self.hold_until())
-                        .to_string(),
-                    subresource: None,
-                },
-            )
-            .is_ok();
-        if ok {
+        let e = self.op.run(
+            "lease:renew",
+            &Verb::MergePatch {
+                context: r.context.clone(),
+                namespace: r.namespace.clone(),
+                resource: "leases.coordination.k8s.io".into(),
+                name: r.name.clone(),
+                patch: req
+                    .renew_patch(chrono::Utc::now(), self.hold_until())
+                    .to_string(),
+                subresource: None,
+            },
+        );
+        if e.ok() {
             *self.lease.borrow_mut() = Some((r, Instant::now()));
+        } else if super::command::vanished(&e.stderr) {
+            *self.lease_lost.borrow_mut() = Some(format!(
+                "lease `{}` is gone (reaped or deleted while this run held it); undoing",
+                r.name
+            ));
         }
     }
 
@@ -648,7 +677,9 @@ impl<'a> OperatorEnvironment<'a> {
     /// Why the guard tripped, if it did.
     #[must_use]
     pub fn guard_tripped(&self) -> Option<String> {
-        self.guard_trip().map(|t| t.to_string())
+        self.guard_trip()
+            .map(|t| t.to_string())
+            .or_else(|| self.stopped())
     }
 
     /// Whether placing `f` wrote to pod `pod` in `ctx`/`ns`.

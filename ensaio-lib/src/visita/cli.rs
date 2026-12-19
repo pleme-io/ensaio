@@ -124,6 +124,11 @@ pub enum VisitaCommand {
         context: Option<String>,
         #[arg(long = "run")]
         run: Option<String>,
+        #[arg(
+            long = "watch",
+            help = "Keep sweeping every reaper.every: reap each expired lease this operator holds; with --run, wait for that run's lease to lapse (reap it) or be released (exit 0)"
+        )]
+        watch: bool,
         #[command(flatten)]
         config: shikumi::cli::ConfigArgs,
         #[command(flatten)]
@@ -174,6 +179,9 @@ fn load(
     flags: &VisitaFlags,
 ) -> anyhow::Result<Loaded> {
     let cfg = VisitaConfig::resolve(config, flags).map_err(|e| anyhow::anyhow!(e))?;
+    for (name, d) in cfg.targets.disabled() {
+        eprintln!("visita config: target `{name}` disabled: {}", d.reason);
+    }
     let src = std::fs::read_to_string(path)?;
     let spec = crate::load_one::<VisitaSpec>(&src)?
         .relative_to(path.parent().unwrap_or_else(|| Path::new(".")));
@@ -199,17 +207,11 @@ pub fn prepare(
     cfg.check()?;
     let mut allowed: Vec<String> = allow.to_vec();
     for t in targets {
-        let entry = cfg
-            .targets
-            .get(t)
-            .ok_or_else(|| format!("--target `{t}` is not in the visita target registry"))?;
+        let entry = cfg.targets.entry(t).map_err(|e| format!("--target: {e}"))?;
         allowed.push(entry.context.clone());
     }
     if let Some(t) = spec.target.clone() {
-        let entry = cfg
-            .targets
-            .get(&t)
-            .ok_or_else(|| format!(":target `{t}` is not in the visita target registry"))?;
+        let entry = cfg.targets.entry(&t).map_err(|e| format!(":target: {e}"))?;
         if !targets.contains(&t) {
             return Err(format!(
                 ":target `{t}` is not allowed; pass --target {t} to name it"
@@ -266,6 +268,13 @@ pub fn prepare(
                     .map(|(n, e)| (n.to_string(), e.clone()))
             })
         });
+    if let Some((name, t)) = &target {
+        let from = chrono::DateTime::from_timestamp(now_unix, 0).unwrap_or_default();
+        let until = from + chrono::Duration::from_std(spec.held_for()).unwrap_or_default();
+        if let Some(c) = super::stopwindow::crossing(&t.stop_windows, from, until)? {
+            return Err(format!("target `{name}`: {c}"));
+        }
+    }
     Ok(Loaded {
         spec,
         config: cfg.clone(),
@@ -434,25 +443,56 @@ pub fn dispatch(cmd: VisitaCommand) -> anyhow::Result<i32> {
                 (None, None) => evidence_dir(None, &spec.name),
             };
             let ev = Evidence::open(&dir)?;
-            let op = Operator::new(&runner, &ev, kubeconfig)
+            let op = Operator::new(&runner, &ev, kubeconfig.clone())
                 .with_client_validation(loaded.config.kubectl.client_validation);
             let mut env = OperatorEnvironment::new(op)
                 .with_run(&run_id)
                 .with_aws(loaded.config.aws_access())
                 .with_hold_poll(loaded.config.extend.poll_every());
+            let interrupt = if loaded.config.interrupt.enabled {
+                let i = super::interrupt::Interrupt::install().map_err(|e| anyhow::anyhow!(e))?;
+                env = env.with_interrupt(i.clone());
+                Some(i)
+            } else {
+                None
+            };
             if let Some((name, t)) = &loaded.target {
                 let cfg = &loaded.config;
                 let operator = cfg.operator_id();
+                env = env.with_stop_windows(t.stop_windows.clone());
                 if cfg.lease.enabled {
                     let ttl = humantime::parse_duration(&cfg.lease.ttl)?;
-                    env = env.with_lease(super::lease::LeaseRequest::new(
-                        spec,
-                        &t.context,
-                        &cfg.lease_namespace(t),
-                        &operator,
-                        &run_id,
-                        ttl,
-                    ));
+                    env = env.with_lease(
+                        super::lease::LeaseRequest::new(
+                            spec,
+                            &t.context,
+                            &cfg.lease_namespace(t),
+                            &operator,
+                            &run_id,
+                            ttl,
+                        )
+                        .with_renewal(cfg.lease.renewal),
+                    );
+                    if cfg.reaper.enabled {
+                        let argv = reaper_argv(
+                            &run_id,
+                            name,
+                            &operator,
+                            &config,
+                            &flags,
+                            kubeconfig.as_ref(),
+                        );
+                        match spawn_reaper(&argv, &run_dir) {
+                            Ok(pid) => eprintln!(
+                                "run {run_id}: reaper watching (pid {pid}, log {})",
+                                run_dir.join("reaper.log").display()
+                            ),
+                            Err(e) => eprintln!(
+                                "run {run_id}: reaper not started ({e}); `ensaio {}` finishes it",
+                                argv.join(" ")
+                            ),
+                        }
+                    }
                 }
                 env = env.with_plan(
                     run_dir.clone(),
@@ -486,6 +526,18 @@ pub fn dispatch(cmd: VisitaCommand) -> anyhow::Result<i32> {
                 std::fs::read_to_string(dir.join("summary.md")).unwrap_or_default()
             );
             eprintln!("evidence: {}", dir.display());
+            if let Some(sig) = interrupt
+                .as_ref()
+                .and_then(super::interrupt::Interrupt::signal)
+            {
+                eprintln!(
+                    "{}: undone {:?}, restore verdict {:?}",
+                    super::interrupt::name(sig),
+                    report.undone,
+                    report.receipt.verdict
+                );
+                return Ok(super::interrupt::exit_code(sig));
+            }
             Ok(match report.receipt.verdict {
                 crate::CertVerdict::Certified => 0,
                 crate::CertVerdict::NotCertified => 1,
@@ -496,14 +548,18 @@ pub fn dispatch(cmd: VisitaCommand) -> anyhow::Result<i32> {
             target,
             context,
             run,
+            watch,
             config,
             flags,
             kubeconfig,
         } => reap(
             &runner,
-            target.as_deref(),
-            context.as_deref(),
-            run.as_deref(),
+            &ReapArgs {
+                target,
+                context,
+                run,
+                watch,
+            },
             &config,
             &flags,
             kubeconfig.as_ref(),
@@ -543,9 +599,10 @@ fn lease_site(
 ) -> anyhow::Result<(String, String)> {
     Ok(match (target, context) {
         (Some(t), _) => {
-            let e = cfg.targets.get(t).ok_or_else(|| {
-                anyhow::anyhow!("--target `{t}` is not in the visita target registry")
-            })?;
+            let e = cfg
+                .targets
+                .entry(t)
+                .map_err(|e| anyhow::anyhow!("--target: {e}"))?;
             (e.context.clone(), cfg.lease_namespace(e))
         }
         (None, Some(c)) => match cfg.target_for_context(c) {
@@ -616,9 +673,16 @@ fn extend(
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
     ));
     let ev = Evidence::open(&ev_dir)?;
+    let windows = plan
+        .target
+        .as_deref()
+        .and_then(|t| cfg.targets.get(t))
+        .map(|t| t.stop_windows.clone())
+        .unwrap_or_default();
     let env = OperatorEnvironment::new(Operator::new(runner, &ev, kubeconfig.cloned()))
         .with_run(&plan.run)
-        .with_plan(dir.clone(), plan.clone());
+        .with_plan(dir.clone(), plan.clone())
+        .with_stop_windows(windows);
     match env.extend(&plan, ask, cfg.extend.cap(), a.allow_node_expiry, &operator) {
         Ok(r) => {
             println!("{}", serde_json::to_string_pretty(&r)?);
@@ -640,84 +704,132 @@ fn extend(
     }
 }
 
+struct ReapArgs {
+    target: Option<String>,
+    context: Option<String>,
+    run: Option<String>,
+    watch: bool,
+}
+
+#[must_use]
+pub fn reaper_argv(
+    run: &str,
+    target: &str,
+    operator: &str,
+    config: &shikumi::cli::ConfigArgs,
+    flags: &VisitaFlags,
+    kubeconfig: Option<&PathBuf>,
+) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "visita",
+        "reap",
+        "--watch",
+        "--run",
+        run,
+        "--target",
+        target,
+        "--operator",
+        operator,
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    for c in &config.config {
+        a.extend(["--config".into(), c.display().to_string()]);
+    }
+    for s in &config.set {
+        a.extend(["--set".into(), s.to_string()]);
+    }
+    if let Some(ns) = &flags.lease.lease_namespace {
+        a.extend(["--lease-namespace".into(), ns.clone()]);
+    }
+    if let Some(k) = kubeconfig {
+        a.extend(["--kubeconfig".into(), k.display().to_string()]);
+    }
+    a
+}
+
+fn spawn_reaper(argv: &[String], run_dir: &Path) -> Result<u32, String> {
+    use std::os::unix::process::CommandExt;
+    std::fs::create_dir_all(run_dir).map_err(|e| e.to_string())?;
+    let log = std::fs::File::create(run_dir.join("reaper.log")).map_err(|e| e.to_string())?;
+    let err = log.try_clone().map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::process::Command::new(exe)
+        .args(argv)
+        .stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(err)
+        .process_group(0)
+        .spawn()
+        .map(|c| c.id())
+        .map_err(|e| e.to_string())
+}
+
 fn reap(
     runner: &ProcessRunner,
-    target: Option<&str>,
-    context: Option<&str>,
-    run: Option<&str>,
+    a: &ReapArgs,
     config: &shikumi::cli::ConfigArgs,
     flags: &VisitaFlags,
     kubeconfig: Option<&PathBuf>,
 ) -> anyhow::Result<i32> {
     let cfg = VisitaConfig::resolve(config, flags).map_err(|e| anyhow::anyhow!(e))?;
-    let (ctx, ns) = lease_site(&cfg, target, context, "reap")?;
-    let operator = cfg.operator_id();
-    let state = super::config::state_home();
-    let scratch = state
-        .join("ensaio/visita/reap")
-        .join(chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string());
-    let lister_ev = Evidence::open(&scratch)?;
-    let lister = OperatorEnvironment::new(Operator::new(runner, &lister_ev, kubeconfig.cloned()));
-    let leases = lister.leases(&ctx, &ns).map_err(|e| anyhow::anyhow!(e))?;
-    let chosen = super::reap::select(&leases, &operator, run, chrono::Utc::now())
+    let (ctx, ns) = lease_site(&cfg, a.target.as_deref(), a.context.as_deref(), "reap")?;
+    let site = super::reap::Site {
+        runner,
+        state: super::config::state_home(),
+        operator: cfg.operator_id(),
+        context: ctx.clone(),
+        namespace: ns.clone(),
+        kubeconfig: kubeconfig.cloned(),
+        client_validation: cfg.kubectl.client_validation,
+        aws: cfg.aws_access(),
+    };
+    if a.watch {
+        let interrupt = super::interrupt::Interrupt::install().map_err(|e| anyhow::anyhow!(e))?;
+        let which = a
+            .run
+            .clone()
+            .map_or(super::reap::Watch::Every, super::reap::Watch::Run);
+        eprintln!(
+            "reaper: watching {ctx}/{ns} for `{}` every {} ({which:?})",
+            site.operator, cfg.reaper.every
+        );
+        let end = super::reap::watch(
+            &site,
+            &which,
+            cfg.reaper.interval(),
+            cfg.reaper.grace(),
+            &|| interrupt.signal().is_some(),
+            &mut |o| println!("{} {}", chrono::Utc::now().to_rfc3339(), o.line),
+        )
         .map_err(|e| anyhow::anyhow!(e))?;
+        println!("reaper: {end:?}");
+        return Ok(match end {
+            super::reap::WatchEnd::Reaped {
+                restored: false, ..
+            } => 1,
+            _ => 0,
+        });
+    }
+    let leases = site.leases().map_err(|e| anyhow::anyhow!(e))?;
+    let chosen = super::reap::select(
+        &leases,
+        &site.operator,
+        a.run.as_deref(),
+        chrono::Utc::now(),
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
     if chosen.is_empty() {
-        println!("nothing to reap: no expired visita lease held by `{operator}` in {ctx}/{ns}");
+        println!(
+            "nothing to reap: no expired visita lease held by `{}` in {ctx}/{ns}",
+            site.operator
+        );
         return Ok(0);
     }
-    let mut all_restored = true;
-    for r in chosen {
-        let dir = super::lease::run_dir(&state, &r.run);
-        let plan = match super::lease::read_plan(&dir) {
-            Ok(p) => p,
-            Err(e) => {
-                all_restored = false;
-                println!(
-                    "{}: no undo plan ({e}); lease `{}` left in place",
-                    r.run, r.lease
-                );
-                continue;
-            }
-        };
-        let natural: NaturalState = match std::fs::read(dir.join("natural-state.json"))
-            .map_err(|e| e.to_string())
-            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
-        {
-            Ok(n) => n,
-            Err(e) => {
-                all_restored = false;
-                println!(
-                    "{}: no natural state ({e}); lease `{}` left in place",
-                    r.run, r.lease
-                );
-                continue;
-            }
-        };
-        let ev_dir = dir.join(format!(
-            "reap-{}",
-            chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
-        ));
-        let ev = Evidence::open(&ev_dir)?;
-        let env = OperatorEnvironment::new(
-            Operator::new(runner, &ev, kubeconfig.cloned())
-                .with_client_validation(cfg.kubectl.client_validation),
-        )
-        .with_run(&plan.run)
-        .with_plan(dir.clone(), plan.clone())
-        .with_aws(cfg.aws_access());
-        let report = super::reap::reap(&env, &plan, &natural).map_err(|e| anyhow::anyhow!(e))?;
-        let restored = report.verdict.tag() == "held" && report.undo_errors.is_empty();
-        all_restored &= restored;
-        println!(
-            "{}: {} — undone {:?}, {} differing, {} missing, {} extra; evidence {}",
-            r.run,
-            report.verdict.tag(),
-            report.undone,
-            report.restore.differing.len(),
-            report.restore.missing.len(),
-            report.restore.extra.len(),
-            ev_dir.display()
-        );
+    let outcomes = site.reap_all(&chosen).map_err(|e| anyhow::anyhow!(e))?;
+    for o in &outcomes {
+        println!("{}", o.line);
     }
-    Ok(i32::from(!all_restored))
+    Ok(i32::from(!outcomes.iter().all(|o| o.restored)))
 }

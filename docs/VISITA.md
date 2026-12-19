@@ -167,7 +167,10 @@ One `TieredConfig` root, `VisitaConfig`, folded by shikumi (app name `visita`):
 each `--config FILE` in order → `VISITA_*` env (`__` nests) → the typed flags
 (`--operator`, `--lease-ttl`, `--lease-namespace`, `--lease-enabled`) →
 `--set path=value`. Maps merge per key (targets from two files add up), lists
-replace whole, an unknown key is refused naming the layer that wrote it.
+replace whole, an unknown key is refused naming the layer that wrote it. Under
+`targets.<name>` the refusal is scoped to the entry: an unknown or ill-typed key
+there disables that one target with the reason (`--target <name>` and
+`:target` name it; every command prints it), and the other targets load.
 `ensaio` ships only the mechanism; the facts (which clusters, which tiers)
 come from the private layer that renders the file.
 
@@ -187,14 +190,26 @@ targets:
     aws:                         # the only source of cloud credentials for aws-fis / ec2-force-stop
       profile: lab
       region: region-1
+    stopWindows:                 # optional; a hold or extend whose span meets one is refused, naming it
+      - name: daily-stop
+        cron: "cron(0 19 * * ? *)"   # cron(...) six fields, a five-field unix line, or seven fields
+        duration: 15m
+        enabled: true            # default
     carve:
       allow: [carve-namespace, fence, apply-manifest, carve-nodepool, chaos-engine,
               pod-chaos, network-chaos, io-chaos, time-chaos, stress-chaos,
               delete-pod, partition, fill-disk, signal, aws-fis, ec2-force-stop]
 lease:
   enabled: true                  # prescribed default
-  ttl: 2h                        # prescribed default
+  ttl: 1h                        # prescribed default
+  renewal: renewing              # default; fixed keeps the lease at max(now + ttl, hold)
   namespace: visita              # optional; overrides every target's
+reaper:
+  enabled: true                  # default; a leased run starts `reap --watch --run <id>` beside it
+  every: 1m                      # default; the watch interval
+  acquireGrace: 15m              # default; a watcher whose run never took its lease exits after this
+interrupt:
+  enabled: true                  # default; SIGINT/SIGTERM undo the run, then exit 128+signal
 windows:
   dir: ~/.local/state/guardrail/windows.d   # default $XDG_STATE_HOME/guardrail/windows.d
 extend:
@@ -240,8 +255,11 @@ lease namespace and refuses if an unexpired one (other than its own) covers any
 of the same scope (`ns/<namespace>` for every selection and fixture,
 `node/<selector>` for a carve-node). It then CREATES (never applies)
 `visita-<run>`: `holderIdentity: <operator>/<run>`, `leaseDurationSeconds`,
-annotations `ensaio.pleme.io/expires`, `/scope`, `/spec`, `/fixtures`. It is
-renewed while the run waits and polls (every ttl/3) and deleted, uid- and
+annotations `ensaio.pleme.io/expires`, `/scope`, `/spec`, `/fixtures`,
+`/renewal`. It is renewed while the run waits and polls (every ttl/3). A
+`renewing` lease (the default) moves only to `now + ttl` and never to the hold,
+so a dead or stuck holder lapses within one ttl and the reaper takes the run; a
+renewal that finds the lease gone stops the run, which undoes. It is deleted, uid- and
 holder-matched, after the last undo and the restore diff. The lease is held
 through that diff, so `run` and `reap` leave the run's own `visita-<run>` out of
 it; any other Lease a natural state selects is still diffed. `kubectl get leases -A -l
@@ -265,6 +283,20 @@ never touched (`--run` on one is refused). A run with no plan or natural state
 on this machine is reported and its lease left in place. Exit 0 = every reaped
 run restored.
 
+`reap --watch` keeps sweeping every `reaper.every`. With `--run <id>` it waits
+for that run: a lapsed lease is reaped, a released one ends the watch (exit 0).
+`run` starts this watcher for its own lease by default (`reaper.enabled`), in
+its own process group, logging to `<run>/reaper.log`; it needs nothing from the
+run process, so a killed run is still put back.
+
+### Signals
+
+`run` installs SIGINT and SIGTERM handlers (`interrupt.enabled`), replacing an
+inherited ignore (a run started from a background shell inherits SIGINT
+ignored). A signal stops the steps at the next step or wait poll, undoes every
+placed fixture from the plan, diffs, releases the lease and exits
+`128 + signal`. SIGKILL cannot be caught: the reaper finishes that run.
+
 ### Extend
 
 `ensaio visita extend --run <id> --by 2h` (or `--until <rfc3339>`; without
@@ -287,15 +319,16 @@ flowchart LR
 | clock | moved by | observed by |
 |---|---|---|
 | the hold | `<run>/hold.json` (a `:wait` also writes its own end there) | a running `:wait` holds to `max(own end, hold.json)`; its step reads `ok, extended to <t>` |
-| the lease | merge patch of `ensaio.pleme.io/expires` and `ensaio.pleme.io/deadline` | `reap`'s expiry sweep; the running process renews to `max(now + ttl, hold)`, never shorter |
+| the lease | merge patch of `ensaio.pleme.io/deadline`; `ensaio.pleme.io/expires` too for a `fixed` lease | `reap`'s expiry sweep; a `fixed` lease renews to `max(now + ttl, hold)`; a `renewing` one to `now + ttl`, and a lapsed one refuses the extend |
 | new nodes | merge patch of each placed pool's `spec.template.spec.expireAfter` to the minutes left, rounded up | Karpenter, for NodeClaims created after the patch; a `Never` or long-enough pool is not patched |
 
 Existing nodes keep their expiry: a Karpenter v1 NodeClaim's `spec` is
 immutable (`self == oldSelf`) and it expires at `creationTimestamp +
 spec.expireAfter`. An extension past any node's expiry is refused, naming each
 node, pool and expiry, unless `--allow-node-expiry`. The pool patch changes the
-pool hash and drifts existing claims; a pool whose budgets are not all
-`nodes: "0"` is refused for that reason.
+pool hash and drifts existing claims; a pool with no `nodes: "0"` budget over
+`Drifted` is refused for that reason. An end that meets a target's stop window
+is refused, naming it.
 
 `--by` counts from the current end: `hold.json`, else the lease expiry. The cap
 counts from the lease's `acquireTime`. Writes go to `<run>/extend-<ts>/steps.jsonl`
@@ -489,7 +522,12 @@ before anything is written; a missing class refuses the run), with one
 `NoSchedule` taint and one template label, the declared requirements and
 limits, `expireAfter` from `:ttl` (else `Never`), and disruption that cannot
 consolidate during the trial (`WhenEmpty`, `consolidateAfter: Never`, a
-`nodes: "0"` budget). `:warm-up` places a pause Deployment that tolerates the
+`nodes: "0"` budget) unless `:consolidation when-empty` or
+`when-empty-or-underutilized` is declared: then `consolidateAfter` is
+`:consolidate-after` (default `1m`) and the budgets are `nodes: "0"` over
+`Drifted` and `100%` over `Empty` and `Underutilized`, so idle load nodes go
+and `extend` still cannot drift them. `:sizing (:parallelism N :cpu-request Q
+:node-cpu C)` replaces `:cpu-limit` with `N x Q + C` (one node of headroom). `:warm-up` places a pause Deployment that tolerates the
 taint and selects the label, so a node exists before later fixtures; it is
 removed first on undo. The `:natural-state` must select `nodepools…` and
 `nodes` by a selector naming the label key, or the spec is refused at load:

@@ -93,6 +93,11 @@ pub enum Refusal {
         pool: String,
         budgets: Value,
     },
+    Lapsed {
+        lease: String,
+        expired: String,
+    },
+    StopWindow(super::stopwindow::Crossing),
 }
 
 impl std::fmt::Display for Refusal {
@@ -146,8 +151,13 @@ impl std::fmt::Display for Refusal {
             ),
             Self::PoolDisruptable { pool, budgets } => write!(
                 f,
-                "refused: NodePool `{pool}` has disruption budgets {budgets}, not nodes \"0\"; patching its expireAfter would drift and replace its nodes"
+                "refused: NodePool `{pool}` has disruption budgets {budgets} with no nodes \"0\" budget over Drifted; patching its expireAfter would drift and replace its nodes"
             ),
+            Self::Lapsed { lease, expired } => write!(
+                f,
+                "refused: renewing lease `{lease}` lapsed at {expired}; its holder stopped renewing, so the run is the reaper's"
+            ),
+            Self::StopWindow(c) => c.fmt(f),
         }
     }
 }
@@ -295,9 +305,12 @@ pub fn budget_closed(pool: &Value) -> bool {
     pool.pointer("/spec/disruption/budgets")
         .and_then(Value::as_array)
         .is_some_and(|b| {
-            !b.is_empty()
-                && b.iter()
-                    .all(|x| x.get("nodes").and_then(Value::as_str) == Some("0"))
+            b.iter().any(|x| {
+                x.get("nodes").and_then(Value::as_str) == Some("0")
+                    && x.get("reasons")
+                        .and_then(Value::as_array)
+                        .is_none_or(|r| r.iter().any(|w| w.as_str() == Some("Drifted")))
+            })
         })
 }
 
@@ -322,9 +335,18 @@ pub fn expire_after_patch(v: &str) -> Value {
 }
 
 #[must_use]
-pub fn lease_patch(until: DateTime<Utc>, now: DateTime<Utc>) -> Value {
+pub fn lease_patch(
+    until: DateTime<Utc>,
+    now: DateTime<Utc>,
+    renewal: lease::Renewal,
+    live: &Value,
+) -> Value {
+    let expires = match renewal {
+        lease::Renewal::Fixed => until,
+        lease::Renewal::Renewing => lease::expires_at(live).map_or(until, |e| e.min(until)),
+    };
     json!({
-        "metadata": {"annotations": {lease::EXPIRES: micro(until), DEADLINE: micro(until)}},
+        "metadata": {"annotations": {lease::EXPIRES: micro(expires), DEADLINE: micro(until)}},
         "spec": {"renewTime": micro(now)},
     })
 }

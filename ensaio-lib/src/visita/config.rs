@@ -120,7 +120,7 @@ pub enum Tier {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Carve {
     pub allow: BTreeSet<FixtureClass>,
     pub requires_window: bool,
@@ -129,7 +129,7 @@ pub struct Carve {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Target {
     pub context: String,
     pub tier: Tier,
@@ -139,10 +139,106 @@ pub struct Target {
     pub carve: Carve,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aws: Option<AwsAccess>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop_windows: Vec<super::stopwindow::StopWindow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disabled {
+    pub reason: String,
+    pub raw: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Targets {
+    loaded: BTreeMap<String, Target>,
+    disabled: BTreeMap<String, Disabled>,
+}
+
+impl Targets {
+    #[must_use]
+    pub fn disabled(&self) -> &BTreeMap<String, Disabled> {
+        &self.disabled
+    }
+
+    pub fn entry(&self, name: &str) -> Result<&Target, String> {
+        if let Some(t) = self.loaded.get(name) {
+            return Ok(t);
+        }
+        match self.disabled.get(name) {
+            Some(d) => Err(format!(
+                "target `{name}` is disabled: {}; the other targets load",
+                d.reason
+            )),
+            None => Err(format!(
+                "target `{name}` is not in the visita target registry"
+            )),
+        }
+    }
+}
+
+impl From<BTreeMap<String, Target>> for Targets {
+    fn from(loaded: BTreeMap<String, Target>) -> Self {
+        Self {
+            loaded,
+            disabled: BTreeMap::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for Targets {
+    type Target = BTreeMap<String, Target>;
+    fn deref(&self) -> &Self::Target {
+        &self.loaded
+    }
+}
+
+impl std::ops::DerefMut for Targets {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.loaded
+    }
+}
+
+impl Serialize for Targets {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(self.loaded.len() + self.disabled.len()))?;
+        for (k, v) in &self.loaded {
+            m.serialize_entry(k, v)?;
+        }
+        for (k, v) in &self.disabled {
+            m.serialize_entry(k, &v.raw)?;
+        }
+        m.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Targets {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = BTreeMap::<String, serde_json::Value>::deserialize(d)?;
+        let mut out = Self::default();
+        for (name, v) in raw {
+            match serde_json::from_value::<Target>(v.clone()) {
+                Ok(t) => {
+                    out.loaded.insert(name, t);
+                }
+                Err(e) => {
+                    out.disabled.insert(
+                        name,
+                        Disabled {
+                            reason: e.to_string(),
+                            raw: v,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct AwsAccess {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
@@ -157,6 +253,7 @@ pub struct LeaseDefaults {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
     pub ttl: String,
+    pub renewal: super::lease::Renewal,
 }
 
 impl Default for LeaseDefaults {
@@ -165,7 +262,51 @@ impl Default for LeaseDefaults {
             enabled: false,
             namespace: None,
             ttl: String::new(),
+            renewal: super::lease::Renewal::Renewing,
         }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReaperPolicy {
+    pub enabled: bool,
+    pub every: String,
+    pub acquire_grace: String,
+}
+
+impl Default for ReaperPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            every: "1m".into(),
+            acquire_grace: "15m".into(),
+        }
+    }
+}
+
+impl ReaperPolicy {
+    #[must_use]
+    pub fn interval(&self) -> std::time::Duration {
+        humantime::parse_duration(&self.every).unwrap_or(std::time::Duration::from_secs(60))
+    }
+
+    #[must_use]
+    pub fn grace(&self) -> std::time::Duration {
+        humantime::parse_duration(&self.acquire_grace)
+            .unwrap_or(std::time::Duration::from_secs(900))
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InterruptPolicy {
+    pub enabled: bool,
+}
+
+impl Default for InterruptPolicy {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -275,7 +416,7 @@ impl Default for Kubectl {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VisitaConfig {
-    pub targets: BTreeMap<String, Target>,
+    pub targets: Targets,
     pub lease: LeaseDefaults,
     pub windows: Windows,
     pub kubectl: Kubectl,
@@ -285,6 +426,8 @@ pub struct VisitaConfig {
     pub hazards: Vec<Hazard>,
     pub coverage: CoveragePolicy,
     pub extend: ExtendPolicy,
+    pub reaper: ReaperPolicy,
+    pub interrupt: InterruptPolicy,
 }
 
 pub const APP: &str = "visita";
@@ -299,7 +442,8 @@ impl TieredConfig for VisitaConfig {
             lease: LeaseDefaults {
                 enabled: true,
                 namespace: None,
-                ttl: "2h".into(),
+                ttl: "1h".into(),
+                renewal: super::lease::Renewal::Renewing,
             },
             ..Self::default()
         }
@@ -350,7 +494,7 @@ impl VisitaConfig {
 
     pub fn check(&self) -> Result<(), String> {
         let mut errs = Vec::new();
-        for (name, t) in &self.targets {
+        for (name, t) in self.targets.iter() {
             if t.context.is_empty() {
                 errs.push(format!("target `{name}`: no context"));
             }
@@ -363,9 +507,18 @@ impl VisitaConfig {
         if self.lease.enabled && humantime::parse_duration(&self.lease.ttl).is_err() {
             errs.push(format!("lease.ttl `{}` is not a duration", self.lease.ttl));
         }
+        for (name, t) in self.targets.iter() {
+            for w in &t.stop_windows {
+                if let Err(e) = w.check() {
+                    errs.push(format!("target `{name}`: {e}"));
+                }
+            }
+        }
         for (k, v) in [
             ("extend.maxTotal", &self.extend.max_total),
             ("extend.poll", &self.extend.poll),
+            ("reaper.every", &self.reaper.every),
+            ("reaper.acquireGrace", &self.reaper.acquire_grace),
         ] {
             if humantime::parse_duration(v).is_err() {
                 errs.push(format!("{k} `{v}` is not a duration"));

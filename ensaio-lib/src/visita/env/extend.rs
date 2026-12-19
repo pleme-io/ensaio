@@ -36,6 +36,9 @@ impl OperatorEnvironment<'_> {
 
     pub fn hold(&self, d: Duration) -> Result<DateTime<Utc>, String> {
         let own = Utc::now() + chrono::Duration::from_std(d).map_err(|e| e.to_string())?;
+        if let Some(c) = super::super::stopwindow::crossing(&self.stop_windows, Utc::now(), own)? {
+            return Err(c.to_string());
+        }
         if let Some(dir) = self.hold_dir()
             && extend::read_hold(&dir).is_none_or(|h| h < own)
             && let Err(e) = extend::write_hold(&dir, own, "wait")
@@ -165,11 +168,21 @@ impl OperatorEnvironment<'_> {
             });
         }
         let at = Utc::now();
+        let renewal = lease::Renewal::of(&live);
+        if renewal == lease::Renewal::Renewing && lease::expired(&live, at) {
+            return refused(Refusal::Lapsed {
+                lease: r.name.clone(),
+                expired: lease::expires_at(&live).map_or_else(|| "?".into(), micro),
+            });
+        }
         let started = extend::started(&live).ok_or_else(|| {
             ExtendError::Failed(format!("lease `{}` has no spec.acquireTime", r.name))
         })?;
         let from = extend::current_end(extend::read_hold(&dir), &live, at);
         let until = extend::deadline(ask, from, started, cap).map_err(ExtendError::Refused)?;
+        if let Some(c) = super::super::stopwindow::crossing(&self.stop_windows, from, until)? {
+            return refused(Refusal::StopWindow(c));
+        }
 
         let pools = self.live_pools(plan)?;
         for (p, live_pool) in &pools {
@@ -213,7 +226,7 @@ impl OperatorEnvironment<'_> {
                 namespace: r.namespace.clone(),
                 resource: "leases.coordination.k8s.io".into(),
                 name: r.name.clone(),
-                patch: extend::lease_patch(until, Utc::now()).to_string(),
+                patch: extend::lease_patch(until, Utc::now(), renewal, &live).to_string(),
                 subresource: None,
             },
         )?;

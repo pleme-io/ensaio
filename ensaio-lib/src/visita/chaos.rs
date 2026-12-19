@@ -57,9 +57,11 @@ pub struct NodepoolShape<'a> {
     pub instance_categories: &'a [String],
     pub instance_sizes: &'a [String],
     pub requirements: &'a [Requirement],
-    pub cpu_limit: &'a str,
+    pub cpu_limit: String,
     pub memory_limit: &'a str,
     pub ttl: Option<&'a str>,
+    pub consolidation: super::faults::Consolidation,
+    pub consolidate_after: &'a str,
 }
 
 impl<'a> NodepoolShape<'a> {
@@ -81,6 +83,9 @@ impl<'a> NodepoolShape<'a> {
                 cpu_limit,
                 memory_limit,
                 ttl,
+                consolidation,
+                consolidate_after,
+                sizing,
                 ..
             } => Some(Self {
                 name,
@@ -94,9 +99,16 @@ impl<'a> NodepoolShape<'a> {
                 instance_categories,
                 instance_sizes,
                 requirements,
-                cpu_limit,
+                cpu_limit: sizing
+                    .as_ref()
+                    .and_then(|z| z.cpu_limit().ok())
+                    .unwrap_or_else(|| cpu_limit.clone()),
                 memory_limit,
                 ttl: ttl.as_deref(),
+                consolidation: *consolidation,
+                consolidate_after: consolidate_after
+                    .as_deref()
+                    .unwrap_or(super::faults::CONSOLIDATE_AFTER),
             }),
             _ => None,
         }
@@ -111,6 +123,25 @@ impl<'a> NodepoolShape<'a> {
         }
         t.insert("effect".into(), json!("NoSchedule"));
         Value::Object(t)
+    }
+}
+
+#[must_use]
+pub fn disruption(p: &NodepoolShape<'_>) -> Value {
+    match p.consolidation {
+        super::faults::Consolidation::Never => json!({
+            "consolidationPolicy": "WhenEmpty",
+            "consolidateAfter": "Never",
+            "budgets": [{"nodes": "0"}],
+        }),
+        c => json!({
+            "consolidationPolicy": c.policy(),
+            "consolidateAfter": p.consolidate_after,
+            "budgets": [
+                {"nodes": "0", "reasons": ["Drifted"]},
+                {"nodes": "100%", "reasons": ["Empty", "Underutilized"]},
+            ],
+        }),
     }
 }
 
@@ -155,11 +186,7 @@ pub fn nodepool_object(p: &NodepoolShape<'_>, run: &str) -> Value {
                 },
             },
             "limits": {"cpu": p.cpu_limit, "memory": p.memory_limit},
-            "disruption": {
-                "consolidationPolicy": "WhenEmpty",
-                "consolidateAfter": "Never",
-                "budgets": [{"nodes": "0"}],
-            },
+            "disruption": disruption(p),
         },
     })
 }

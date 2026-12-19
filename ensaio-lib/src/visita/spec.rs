@@ -470,6 +470,7 @@ pub enum Action {
         instance_sizes: Vec<String>,
         #[serde(default)]
         requirements: Vec<Requirement>,
+        #[serde(default)]
         cpu_limit: String,
         memory_limit: String,
         #[serde(default)]
@@ -478,6 +479,12 @@ pub enum Action {
         warm_up: Option<WarmUp>,
         #[serde(default)]
         timeout: Option<String>,
+        #[serde(default)]
+        consolidation: super::faults::Consolidation,
+        #[serde(default)]
+        consolidate_after: Option<String>,
+        #[serde(default)]
+        sizing: Option<super::faults::PoolSizing>,
     },
     ChaosEngine {
         #[serde(default)]
@@ -888,6 +895,17 @@ pub const OPERATOR_KINDS: [AssertionKind; 8] = [
 ];
 
 impl VisitaSpec {
+    #[must_use]
+    pub fn held_for(&self) -> std::time::Duration {
+        self.steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Wait(d) => humantime::parse_duration(d).ok(),
+                _ => None,
+            })
+            .sum()
+    }
+
     /// Resolve every relative manifest `:file` against `dir` — the directory
     /// of the spec file — so a spec means the same thing from any working
     /// directory.

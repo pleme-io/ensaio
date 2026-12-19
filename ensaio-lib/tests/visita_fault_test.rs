@@ -1780,3 +1780,87 @@ fn a_fault_that_did_not_take_effect_fails_its_placement() {
     assert!(r.aborted.unwrap().contains("is running"));
     assert!(l.all("NodePool").is_empty());
 }
+
+#[test]
+fn a_consolidating_load_pool_renders_underutilized_with_a_short_consolidate_after() {
+    let s = spec(
+        &POOL.replace(
+            ":cpu-limit \"16\"",
+            ":cpu-limit \"16\" :consolidation when-empty-or-underutilized",
+        ),
+        "",
+    );
+    s.validate(&["lab-ctx".into()]).unwrap();
+    let a = s.fixtures[0].action.as_ref().unwrap();
+    let p = chaos::nodepool_object(&chaos::NodepoolShape::of(a).unwrap(), "run-1");
+    let d = &p["spec"]["disruption"];
+    assert_eq!(d["consolidationPolicy"], "WhenEmptyOrUnderutilized");
+    assert_eq!(d["consolidateAfter"], "1m");
+    assert_eq!(
+        d["budgets"],
+        json!([{"nodes": "0", "reasons": ["Drifted"]}, {"nodes": "100%", "reasons": ["Empty", "Underutilized"]}])
+    );
+    assert!(ensaio::visita::extend::budget_closed(&p));
+    let s = spec(
+        &POOL.replace(
+            ":cpu-limit \"16\"",
+            ":cpu-limit \"16\" :consolidation when-empty-or-underutilized :consolidate-after \"30s\"",
+        ),
+        "",
+    );
+    let a = s.fixtures[0].action.as_ref().unwrap();
+    let p = chaos::nodepool_object(&chaos::NodepoolShape::of(a).unwrap(), "run-1");
+    assert_eq!(p["spec"]["disruption"]["consolidateAfter"], "30s");
+    let s = spec(
+        &POOL.replace(
+            ":cpu-limit \"16\"",
+            ":cpu-limit \"16\" :consolidate-after \"30s\"",
+        ),
+        "",
+    );
+    assert!(refusal(&s).contains(":consolidate-after needs :consolidation"));
+}
+
+#[test]
+fn a_pool_cpu_limit_derives_from_parallelism_times_request_plus_one_node() {
+    let sized = POOL.replace(
+        ":cpu-limit \"16\"",
+        ":sizing (:parallelism 6 :cpu-request \"7\" :node-cpu \"16\")",
+    );
+    let s = spec(&sized, "");
+    s.validate(&["lab-ctx".into()]).unwrap();
+    let a = s.fixtures[0].action.as_ref().unwrap();
+    let p = chaos::nodepool_object(&chaos::NodepoolShape::of(a).unwrap(), "run-1");
+    assert_eq!(p["spec"]["limits"]["cpu"], "58");
+    let s = spec(
+        &POOL.replace(
+            ":cpu-limit \"16\"",
+            ":sizing (:parallelism 3 :cpu-request \"3500m\" :node-cpu \"16\")",
+        ),
+        "",
+    );
+    let a = s.fixtures[0].action.as_ref().unwrap();
+    let p = chaos::nodepool_object(&chaos::NodepoolShape::of(a).unwrap(), "run-1");
+    assert_eq!(p["spec"]["limits"]["cpu"], "26500m");
+    let both = POOL.replace(
+        ":cpu-limit \"16\"",
+        ":cpu-limit \"16\" :sizing (:parallelism 6 :cpu-request \"7\" :node-cpu \"16\")",
+    );
+    assert!(refusal(&spec(&both, "")).contains("both :cpu-limit and :sizing"));
+    let zero = POOL.replace(
+        ":cpu-limit \"16\"",
+        ":sizing (:parallelism 0 :cpu-request \"7\" :node-cpu \"16\")",
+    );
+    assert!(refusal(&spec(&zero, "")).contains(":parallelism must be at least 1"));
+}
+
+#[test]
+fn a_frozen_pool_budget_is_closed_and_an_open_drift_budget_is_not() {
+    let closed = json!({"spec": {"disruption": {"budgets": [{"nodes": "0"}]}}});
+    let open = json!({"spec": {"disruption": {"budgets": [{"nodes": "10%"}]}}});
+    let empty_only =
+        json!({"spec": {"disruption": {"budgets": [{"nodes": "0", "reasons": ["Empty"]}]}}});
+    assert!(ensaio::visita::extend::budget_closed(&closed));
+    assert!(!ensaio::visita::extend::budget_closed(&open));
+    assert!(!ensaio::visita::extend::budget_closed(&empty_only));
+}

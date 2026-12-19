@@ -15,6 +15,37 @@ pub const SPEC: &str = "ensaio.pleme.io/spec";
 pub const FIXTURES: &str = "ensaio.pleme.io/fixtures";
 pub const RUN: &str = "ensaio.pleme.io/run";
 pub const PLAN: &str = "plan.json";
+pub const RENEWAL: &str = "ensaio.pleme.io/renewal";
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Renewal {
+    #[default]
+    Renewing,
+    Fixed,
+}
+
+impl Renewal {
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Renewing => "renewing",
+            Self::Fixed => "fixed",
+        }
+    }
+
+    #[must_use]
+    pub fn of(lease: &Value) -> Self {
+        match lease
+            .pointer("/metadata/annotations")
+            .and_then(|a| a.get(RENEWAL))
+            .and_then(Value::as_str)
+        {
+            Some("renewing") => Self::Renewing,
+            _ => Self::Fixed,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +59,12 @@ pub struct LeaseRequest {
     pub scope: BTreeSet<String>,
     pub spec: String,
     pub fixtures: Vec<String>,
+    #[serde(default = "fixed")]
+    pub renewal: Renewal,
+}
+
+fn fixed() -> Renewal {
+    Renewal::Fixed
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -93,7 +130,14 @@ impl LeaseRequest {
             scope: spec.scope(),
             spec: spec.name.clone(),
             fixtures: spec.fixtures.iter().map(|f| f.name.clone()).collect(),
+            renewal: Renewal::Fixed,
         }
+    }
+
+    #[must_use]
+    pub fn with_renewal(mut self, renewal: Renewal) -> Self {
+        self.renewal = renewal;
+        self
     }
 
     #[must_use]
@@ -115,6 +159,7 @@ impl LeaseRequest {
                     SCOPE: serde_json::to_string(&self.scope).unwrap_or_default(),
                     SPEC: self.spec,
                     FIXTURES: self.fixtures.join(","),
+                    RENEWAL: self.renewal.word(),
                 },
             },
             "spec": {
@@ -128,6 +173,7 @@ impl LeaseRequest {
 
     #[must_use]
     pub fn renew_patch(&self, now: DateTime<Utc>, floor: Option<DateTime<Utc>>) -> Value {
+        let floor = floor.filter(|_| self.renewal == Renewal::Fixed);
         let until = floor.map_or(self.expires(now), |f| f.max(self.expires(now)));
         json!({
             "metadata": {"annotations": {EXPIRES: micro(until)}},

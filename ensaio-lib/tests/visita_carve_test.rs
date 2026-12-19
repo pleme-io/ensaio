@@ -679,7 +679,7 @@ targets:
 fn config_folds_prescribed_defaults_under_the_registry_file() {
     let c = config(REGISTRY);
     assert!(c.lease.enabled);
-    assert_eq!(c.lease.ttl, "2h");
+    assert_eq!(c.lease.ttl, "1h");
     assert_eq!(c.targets["lab"].carve.allow.len(), 3);
     assert_eq!(c.target_for_context("prod-ctx").unwrap().0, "prod");
     assert_eq!(c.lease_namespace(&c.targets["lab"]), "lab");
@@ -1270,14 +1270,17 @@ fn a_running_wait_holds_until_an_extended_deadline() {
         .with_run("carve-hold")
         .with_plan(run_dir.clone(), plan_for(&s, "carve-hold", Value::Null))
         .with_hold_poll(Duration::from_millis(20));
-    let until = chrono::Utc::now() + chrono::Duration::milliseconds(1500);
     let d = run_dir.clone();
     let writer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
+        while extend::read_hold(&d).is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let until = chrono::Utc::now() + chrono::Duration::milliseconds(1500);
         extend::write_hold(&d, until, "extend").unwrap();
+        until
     });
     let r = run(&s, &env).unwrap();
-    writer.join().unwrap();
+    let until = writer.join().unwrap();
     assert_eq!(
         r.receipt.verdict,
         CertVerdict::Certified,
@@ -1638,4 +1641,571 @@ fn negative_control_a_foreign_lease_left_behind_is_still_extra() {
     assert_eq!(report.restore.extra.len(), 1, "{report:#?}");
     assert!(report.restore.extra[0].to_string().contains("visita-stray"));
     assert_ne!(report.verdict.tag(), "held");
+}
+
+fn expire_lease(c: &Cluster, name: &str) {
+    let mut l = c.get("lab", "Lease", name).unwrap();
+    l["metadata"]["annotations"][lease::EXPIRES] = json!("2020-01-01T00:00:00.000000Z");
+    c.put("lab", l);
+}
+
+fn site<'a>(c: &'a Cluster, run_dir: &std::path::Path) -> ensaio::visita::reap::Site<'a> {
+    ensaio::visita::reap::Site {
+        runner: c,
+        state: run_dir.ancestors().nth(3).unwrap().to_path_buf(),
+        operator: "alice".into(),
+        context: "lab-ctx".into(),
+        namespace: "lab".into(),
+        kubeconfig: None,
+        client_validation: true,
+        aws: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn the_reaper_watch_reaps_a_lapsed_run_without_anyone_calling_reap() {
+    use ensaio::visita::reap::{Watch, WatchEnd, watch};
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(
+        &c,
+        &s,
+        "watch",
+        "carve-lapsed",
+        Duration::from_secs(600),
+        Value::Null,
+    );
+    let ticks = std::cell::Cell::new(0);
+    let mut lines = Vec::new();
+    let end = watch(
+        &site(&c, &run_dir),
+        &Watch::Run("carve-lapsed".into()),
+        Duration::from_millis(5),
+        Duration::from_secs(60),
+        &|| {
+            ticks.set(ticks.get() + 1);
+            if ticks.get() == 3 {
+                expire_lease(&c, "visita-carve-lapsed");
+            }
+            ticks.get() > 500
+        },
+        &mut |o| lines.push(o.line.clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        end,
+        WatchEnd::Reaped {
+            run: "carve-lapsed".into(),
+            restored: true
+        },
+        "{lines:?}"
+    );
+    assert!(c.get("", "Namespace", "carved").is_none());
+    assert_eq!(c.count("Lease"), 0);
+    assert!(lease::read_plan(&run_dir).unwrap().finished);
+}
+
+#[test]
+fn the_reaper_watch_leaves_a_live_lease_alone_and_ends_when_it_is_released() {
+    use ensaio::visita::reap::{Watch, WatchEnd, watch};
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(
+        &c,
+        &s,
+        "watch-live",
+        "carve-live",
+        Duration::from_secs(600),
+        Value::Null,
+    );
+    let ticks = std::cell::Cell::new(0);
+    let end = watch(
+        &site(&c, &run_dir),
+        &Watch::Run("carve-live".into()),
+        Duration::from_millis(5),
+        Duration::from_secs(60),
+        &|| {
+            ticks.set(ticks.get() + 1);
+            ticks.get() > 6
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(end, WatchEnd::Stopped);
+    assert!(c.get("", "Namespace", "carved").is_some());
+    c.objects.borrow_mut().retain(|(_, k, _), _| k != "Lease");
+    let end = watch(
+        &site(&c, &run_dir),
+        &Watch::Run("carve-live".into()),
+        Duration::from_millis(5),
+        Duration::from_secs(60),
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        end,
+        WatchEnd::Released {
+            run: "carve-live".into()
+        }
+    );
+}
+
+#[test]
+fn the_reaper_watch_sweeps_every_expired_lease_of_this_operator() {
+    use ensaio::visita::reap::{Watch, WatchEnd, watch};
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(
+        &c,
+        &s,
+        "watch-every",
+        "carve-swept",
+        Duration::from_secs(600),
+        Value::Null,
+    );
+    expire_lease(&c, "visita-carve-swept");
+    let ticks = std::cell::Cell::new(0);
+    let mut reaped = Vec::new();
+    let end = watch(
+        &site(&c, &run_dir),
+        &Watch::Every,
+        Duration::from_millis(5),
+        Duration::from_secs(60),
+        &|| {
+            ticks.set(ticks.get() + 1);
+            ticks.get() > 4
+        },
+        &mut |o| reaped.push((o.run.clone(), o.restored)),
+    )
+    .unwrap();
+    assert_eq!(end, WatchEnd::Stopped);
+    assert_eq!(reaped, [("carve-swept".to_string(), true)]);
+    assert!(c.get("", "Namespace", "carved").is_none());
+}
+
+#[test]
+fn a_targeted_run_starts_a_reaper_watching_its_own_lease_by_default() {
+    let c = config(REGISTRY);
+    assert!(c.reaper.enabled);
+    assert_eq!(c.reaper.interval(), Duration::from_secs(60));
+    assert_eq!(c.reaper.grace(), Duration::from_secs(900));
+    let off = config(&format!("{REGISTRY}reaper:\n  enabled: false\n"));
+    assert!(!off.reaper.enabled);
+    let args = shikumi::cli::ConfigArgs {
+        config: vec![PathBuf::from("/x/bench.yaml")],
+        set: Vec::new(),
+    };
+    let argv = ensaio::visita::cli::reaper_argv(
+        "bench-r1",
+        "lab",
+        "alice",
+        &args,
+        &ensaio::visita::config::VisitaFlags::default(),
+        None,
+    );
+    assert_eq!(
+        argv,
+        [
+            "visita",
+            "reap",
+            "--watch",
+            "--run",
+            "bench-r1",
+            "--target",
+            "lab",
+            "--operator",
+            "alice",
+            "--config",
+            "/x/bench.yaml"
+        ]
+    );
+}
+
+#[test]
+fn the_default_lease_is_a_renewing_hour() {
+    let c = config(REGISTRY);
+    assert_eq!(c.lease.ttl, "1h");
+    assert_eq!(c.lease.renewal, lease::Renewal::Renewing);
+    let fixed = config(&format!("{REGISTRY}lease:\n  renewal: fixed\n"));
+    assert_eq!(fixed.lease.renewal, lease::Renewal::Fixed);
+}
+
+#[test]
+fn a_renewing_lease_never_floors_at_the_hold_so_a_dead_holder_lapses_within_the_ttl() {
+    let s = spec(CARVE_NS, "");
+    let req = lease_req(&s, "alice", "carve-r1", Duration::from_secs(60))
+        .with_renewal(lease::Renewal::Renewing);
+    let now = chrono::Utc::now();
+    let later = now + chrono::Duration::hours(9);
+    let p = req.renew_patch(now, Some(later));
+    assert_eq!(
+        p["metadata"]["annotations"][lease::EXPIRES],
+        lease::micro(req.expires(now))
+    );
+    let o = req.object(now);
+    assert_eq!(o["metadata"]["annotations"][lease::RENEWAL], "renewing");
+    assert_eq!(lease::Renewal::of(&o), lease::Renewal::Renewing);
+    assert!(lease::expired(&o, now + chrono::Duration::seconds(61)));
+}
+
+fn renewing_run(c: &Cluster, s: &VisitaSpec, tag: &str, run: &str) -> PathBuf {
+    let run_dir = lease::run_dir(&scratch(tag), run);
+    let ev = Evidence::open(&run_dir).unwrap();
+    let env = OperatorEnvironment::new(Operator::new(c, &ev, None))
+        .with_run(run)
+        .with_lease(
+            lease_req(s, "alice", run, Duration::from_secs(600))
+                .with_renewal(lease::Renewal::Renewing),
+        )
+        .with_plan(run_dir.clone(), plan_for(s, run, Value::Null));
+    env.acquire_lease().unwrap();
+    env.track(&[], false);
+    run_dir
+}
+
+#[test]
+fn extend_of_a_renewing_lease_moves_the_deadline_not_the_expiry() {
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = renewing_run(&c, &s, "ext-renew", "carve-renew");
+    let before = lease::expires_at(&c.get("lab", "Lease", "visita-carve-renew").unwrap()).unwrap();
+    let r = extend_run(&c, &run_dir, Ask::By(3 * H), 12 * H, false).unwrap();
+    let live = c.get("lab", "Lease", "visita-carve-renew").unwrap();
+    assert_eq!(lease::expires_at(&live).unwrap(), before);
+    assert_eq!(
+        live["metadata"]["annotations"][extend::DEADLINE],
+        json!(r.until)
+    );
+    assert_eq!(
+        extend::read_hold(&run_dir).map(lease::micro),
+        Some(r.until.clone())
+    );
+}
+
+#[test]
+fn extend_refuses_a_lapsed_renewing_lease() {
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = renewing_run(&c, &s, "ext-lapsed", "carve-gone");
+    expire_lease(&c, "visita-carve-gone");
+    let writes = c.writes();
+    let e = extend_run(&c, &run_dir, Ask::By(H), 12 * H, false).unwrap_err();
+    assert!(
+        matches!(e, ExtendError::Refused(Refusal::Lapsed { .. })),
+        "{e:?}"
+    );
+    assert!(e.to_string().contains("lapsed"), "{e}");
+    assert_eq!(c.writes(), writes);
+}
+
+#[test]
+fn an_interrupt_mid_wait_undoes_every_placed_fixture_and_records_why() {
+    let c = seeded();
+    let s = spec(
+        &format!("{CARVE_NS} {NODE}"),
+        r#"(:place "ns") (:place "node") (:wait "30s")"#,
+    );
+    let run_dir = lease::run_dir(&scratch("sigint"), "carve-sig");
+    let ev = Evidence::open(&run_dir).unwrap();
+    let interrupt = ensaio::visita::interrupt::Interrupt::new();
+    let env = OperatorEnvironment::new(Operator::new(&c, &ev, None))
+        .with_run("carve-sig")
+        .with_lease(lease_req(
+            &s,
+            "alice",
+            "carve-sig",
+            Duration::from_secs(600),
+        ))
+        .with_plan(run_dir.clone(), plan_for(&s, "carve-sig", Value::Null))
+        .with_hold_poll(Duration::from_millis(20))
+        .with_interrupt(interrupt.clone());
+    let tripper = {
+        let i = interrupt.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            i.trip(ensaio::visita::interrupt::SIGINT);
+        })
+    };
+    let started = std::time::Instant::now();
+    let r = run(&s, &env).unwrap();
+    tripper.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(
+        r.aborted
+            .as_deref()
+            .unwrap_or_default()
+            .contains("interrupted by SIGINT"),
+        "{:?}",
+        r.aborted
+    );
+    assert!(
+        r.steps.iter().any(|x| x.step == "wait 30s"),
+        "{:?}",
+        r.steps
+    );
+    assert_eq!(r.placed, ["ns", "node"]);
+    assert_eq!(r.undone.len(), 2, "{:?}", r.undone);
+    assert!(c.get("", "Namespace", "carved").is_none());
+    assert!(
+        c.get("", "Node", "node-a").unwrap()["spec"]
+            .get("taints")
+            .is_none()
+    );
+    assert_eq!(c.count("Lease"), 0);
+    assert!(lease::read_plan(&run_dir).unwrap().finished);
+}
+
+#[test]
+fn a_renewal_that_finds_the_lease_gone_stops_the_run() {
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns") (:wait "30s")"#);
+    let run_dir = lease::run_dir(&scratch("lost"), "carve-lost");
+    let ev = Evidence::open(&run_dir).unwrap();
+    let env = OperatorEnvironment::new(Operator::new(&c, &ev, None))
+        .with_run("carve-lost")
+        .with_lease(
+            lease_req(&s, "alice", "carve-lost", Duration::from_secs(1))
+                .with_renewal(lease::Renewal::Renewing),
+        )
+        .with_plan(run_dir.clone(), plan_for(&s, "carve-lost", Value::Null))
+        .with_hold_poll(Duration::from_millis(20));
+    env.acquire_lease().unwrap();
+    c.objects.borrow_mut().retain(|(_, k, _), _| k != "Lease");
+    std::thread::sleep(Duration::from_millis(1100));
+    env.renew_lease();
+    assert!(
+        env.stopped().unwrap().contains("is gone"),
+        "{:?}",
+        env.stopped()
+    );
+}
+
+const STOPPED: &str = r#"
+targets:
+  stage:
+    context: lab-ctx
+    tier: staging
+    namespace: lab
+    carve:
+      allow: [carve-namespace, fence, carve-node]
+    stopWindows:
+      - name: daily-stop
+        cron: "cron(0 19 * * ? *)"
+        duration: 15m
+"#;
+
+fn utc(s: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+}
+
+#[test]
+fn a_hold_that_crosses_a_stop_window_is_found_naming_the_window() {
+    use ensaio::visita::stopwindow::{StopWindow, crossing};
+    let w = [StopWindow {
+        name: "daily-stop".into(),
+        cron: "cron(0 19 * * ? *)".into(),
+        duration: "15m".into(),
+        enabled: true,
+    }];
+    let c = crossing(&w, utc("2026-12-19T16:59:41Z"), utc("2026-12-20T01:59:41Z"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.window, "daily-stop");
+    assert_eq!(c.starts, "2026-12-19T19:00:00.000000Z");
+    assert!(c.to_string().contains("stop window `daily-stop`"), "{c}");
+    assert!(
+        crossing(&w, utc("2026-12-19T17:00:00Z"), utc("2026-12-19T18:59:00Z"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        crossing(&w, utc("2026-12-19T19:05:00Z"), utc("2026-12-19T19:30:00Z"))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        crossing(&w, utc("2026-12-19T19:15:00Z"), utc("2026-12-20T18:00:00Z"))
+            .unwrap()
+            .is_none()
+    );
+    let off = [StopWindow {
+        enabled: false,
+        ..w[0].clone()
+    }];
+    assert!(
+        crossing(
+            &off,
+            utc("2026-12-19T16:00:00Z"),
+            utc("2026-12-20T01:00:00Z")
+        )
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[test]
+fn prepare_refuses_a_run_whose_waits_cross_the_targets_stop_window() {
+    let cfg = config(STOPPED);
+    cfg.check().unwrap();
+    let s = load_one::<VisitaSpec>(&format!(
+        r#"(defvisita :name "held" :claim "c" :target "stage" {NATURAL} :fixtures ({CARVE_NS}) :steps ((:place "ns") (:wait "9h")))"#
+    ))
+    .unwrap();
+    let at = utc("2026-12-19T16:59:41Z").timestamp();
+    let err = prepare(s.clone(), &cfg, &[], &["stage".into()], &[], at)
+        .err()
+        .unwrap();
+    assert!(
+        err.contains("target `stage`") && err.contains("stop window `daily-stop`"),
+        "{err}"
+    );
+    let morning = utc("2026-12-19T07:00:00Z").timestamp();
+    assert!(prepare(s, &cfg, &[], &["stage".into()], &[], morning).is_ok());
+    let bad = config(&STOPPED.replace("cron(0 19 * * ? *)", "whenever"));
+    assert!(bad.check().unwrap_err().contains("daily-stop"));
+}
+
+#[test]
+fn extend_refuses_an_end_past_a_stop_window() {
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(
+        &c,
+        &s,
+        "ext-stop",
+        "carve-stop",
+        Duration::from_secs(600),
+        Value::Null,
+    );
+    let plan = lease::read_plan(&run_dir).unwrap();
+    let ev = Evidence::open(&run_dir.join("extend")).unwrap();
+    let now = chrono::Utc::now();
+    let soon = now + chrono::Duration::minutes(90);
+    let window = ensaio::visita::stopwindow::StopWindow {
+        name: "soon-stop".into(),
+        cron: format!("cron({} {} * * ? *)", soon.format("%M"), soon.format("%H")),
+        duration: "15m".into(),
+        enabled: true,
+    };
+    let env = OperatorEnvironment::new(Operator::new(&c, &ev, None))
+        .with_run(&plan.run)
+        .with_plan(run_dir.clone(), plan.clone())
+        .with_stop_windows(vec![window]);
+    let writes = c.writes();
+    let e = env
+        .extend(&plan, Ask::By(3 * H), 12 * H, false, "alice")
+        .unwrap_err();
+    assert!(
+        matches!(e, ExtendError::Refused(Refusal::StopWindow(_))),
+        "{e:?}"
+    );
+    assert!(e.to_string().contains("soon-stop"), "{e}");
+    assert_eq!(c.writes(), writes);
+}
+
+const STALE: &str = r"
+targets:
+  good:
+    context: lab-ctx
+    tier: development
+    namespace: lab
+    carve:
+      allow: [carve-namespace]
+  stale:
+    context: stale-ctx
+    tier: development
+    node: stale
+    carve:
+      allow: [carve-namespace]
+";
+
+#[test]
+fn an_unknown_key_under_one_target_disables_only_that_target() {
+    let cfg = config(STALE);
+    cfg.check().unwrap();
+    assert!(cfg.targets.get("good").is_some());
+    assert!(cfg.targets.get("stale").is_none());
+    let why = cfg.targets.entry("stale").unwrap_err();
+    assert!(
+        why.contains("target `stale` is disabled") && why.contains("unknown field `node`"),
+        "{why}"
+    );
+    assert!(
+        prepare(
+            spec(CARVE_NS, ""),
+            &cfg,
+            &["lab-ctx".into()],
+            &["good".into()],
+            &[],
+            0
+        )
+        .is_ok()
+    );
+    let err = prepare(
+        spec(CARVE_NS, ""),
+        &cfg,
+        &["lab-ctx".into()],
+        &["stale".into()],
+        &[],
+        0,
+    )
+    .err()
+    .unwrap();
+    assert!(err.contains("disabled") && err.contains("`node`"), "{err}");
+    let nested = config(
+        "targets:\n  good:\n    context: good-ctx\n    tier: development\n  stale:\n    context: stale-ctx\n    tier: development\n    carve:\n      typo: 1\n",
+    );
+    assert!(nested.targets.entry("stale").unwrap_err().contains("typo"));
+    assert!(nested.targets.get("good").is_some());
+}
+
+#[test]
+fn a_document_without_unknown_target_keys_loads_every_target() {
+    let cfg = config(&STALE.replace("    node: stale\n", ""));
+    assert!(cfg.targets.disabled().is_empty());
+    assert_eq!(cfg.targets.len(), 2);
+    let dir = scratch("cfg-top");
+    let p = dir.join("v.yaml");
+    std::fs::write(&p, format!("{STALE}leese: {{}}\n")).unwrap();
+    assert!(
+        VisitaConfig::from_layers(&[
+            shikumi::ProgressiveLayer::try_from_config_override(&p).unwrap()
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn the_reaper_watch_waits_for_the_lease_then_gives_up_when_none_was_taken() {
+    use ensaio::visita::reap::{Watch, WatchEnd, watch};
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(
+        &c,
+        &s,
+        "watch-early",
+        "carve-early",
+        Duration::from_secs(600),
+        Value::Null,
+    );
+    let st = site(&c, &run_dir);
+    let end = watch(
+        &st,
+        &Watch::Run("carve-unleased".into()),
+        Duration::from_millis(5),
+        Duration::from_millis(60),
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        end,
+        WatchEnd::NeverLeased {
+            run: "carve-unleased".into()
+        }
+    );
+    assert!(c.get("", "Namespace", "carved").is_some());
 }
