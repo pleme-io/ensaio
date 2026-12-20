@@ -162,6 +162,13 @@ fn a_param_declared_twice_or_without_a_default_is_refused() {
 }
 
 #[test]
+fn an_empty_params_list_declares_nothing() {
+    let src = literal_src().replace(":claim \"c\"", ":claim \"c\" :params ()");
+    let s = params::load(&src, &none(), &none()).unwrap();
+    assert!(s.params.is_empty() && s.bound.is_empty());
+}
+
+#[test]
 fn the_param_flag_is_name_equals_value() {
     assert_eq!(
         params::flag_map(&["a=1".into(), "b=x=y".into()]).unwrap(),
