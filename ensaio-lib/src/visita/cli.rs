@@ -505,6 +505,9 @@ pub fn dispatch(cmd: VisitaCommand) -> anyhow::Result<i32> {
                     if cfg.extend.requests.enabled {
                         env = env.with_extend_requests(cfg.extend.cap(), &operator);
                     }
+                    if cfg.extend.follow.enabled {
+                        env = env.with_deadline_follow(cfg.extend.cap(), &operator);
+                    }
                     if cfg.reaper.enabled {
                         let argv = reaper_argv(
                             &run_id,
@@ -661,7 +664,10 @@ fn install_in_cluster_reaper(loaded: &mut Loaded, run_id: &str) -> anyhow::Resul
     Ok(None)
 }
 
-fn credential_preflight(loaded: &Loaded, kubeconfig: Option<&Path>) -> anyhow::Result<Option<String>> {
+fn credential_preflight(
+    loaded: &Loaded,
+    kubeconfig: Option<&Path>,
+) -> anyhow::Result<Option<String>> {
     let cfg = &loaded.config.credential;
     let ctx = loaded
         .target
@@ -671,8 +677,8 @@ fn credential_preflight(loaded: &Loaded, kubeconfig: Option<&Path>) -> anyhow::R
     let Some(ctx) = ctx else {
         return Ok(None);
     };
-    let end = chrono::Utc::now()
-        + chrono::Duration::from_std(loaded.spec.held_for()).unwrap_or_default();
+    let end =
+        chrono::Utc::now() + chrono::Duration::from_std(loaded.spec.held_for()).unwrap_or_default();
     match super::credential::preflight(cfg, kubeconfig, &ctx, end, "the run") {
         super::credential::Preflight::Refused { reason } => Ok(Some(reason)),
         super::credential::Preflight::Warned { reason } => {
@@ -801,7 +807,13 @@ fn extend(
         .with_stop_windows(windows)
         .with_credential_gate(Box::new(move |end| {
             let ctx = gate_ctx.as_deref()?;
-            match super::credential::preflight(&gate_cfg, gate_kube.as_deref(), ctx, end, "the extended hold") {
+            match super::credential::preflight(
+                &gate_cfg,
+                gate_kube.as_deref(),
+                ctx,
+                end,
+                "the extended hold",
+            ) {
                 super::credential::Preflight::Refused { reason } => Some(reason),
                 super::credential::Preflight::Warned { reason } => {
                     eprintln!("warning: {reason}");
@@ -811,14 +823,36 @@ fn extend(
             }
         }));
     match env.extend(&plan, ask, cfg.extend.cap(), a.allow_node_expiry, &operator) {
-        Ok(r) => {
+        Ok(mut r) => {
+            let code = if cfg.extend.follow.enabled {
+                let ack = env.await_holder(
+                    &plan,
+                    &r.until,
+                    cfg.extend.ack_wait(),
+                    cfg.extend
+                        .poll_every()
+                        .min(std::time::Duration::from_secs(5)),
+                );
+                let code = match &ack {
+                    super::extend::HolderAck::HeldByRunningWait { .. } => 0,
+                    super::extend::HolderAck::RefusedByRunningWait { .. } => 1,
+                    super::extend::HolderAck::NoLiveHolder { .. } => 2,
+                };
+                r.holder = Some(ack);
+                code
+            } else {
+                0
+            };
             println!("{}", serde_json::to_string_pretty(&r)?);
             println!(
-                "{}: held until {} (was {}); existing nodes keep the expiry they were created with",
+                "{}: lease granted until {} (was {}); existing nodes keep the expiry they were created with",
                 r.run, r.until, r.from
             );
+            if let Some(h) = &r.holder {
+                println!("{h}");
+            }
             eprintln!("evidence: {}", ev_dir.display());
-            Ok(0)
+            Ok(code)
         }
         Err(super::extend::ExtendError::Refused(why)) => {
             println!("{}", serde_json::to_string_pretty(&why)?);

@@ -72,11 +72,8 @@ pub fn parse_ini(text: &str) -> Ini {
 }
 
 fn profile_section<'a>(ini: &'a Ini, profile: &str) -> Option<&'a BTreeMap<String, String>> {
-    ini.get(&format!("profile {profile}")).or_else(|| {
-        (profile == "default")
-            .then(|| ini.get("default"))
-            .flatten()
-    })
+    ini.get(&format!("profile {profile}"))
+        .or_else(|| (profile == "default").then(|| ini.get("default")).flatten())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +93,9 @@ pub fn sso_key(ini: &Ini, profile: &str) -> Result<SsoKey, String> {
                 .get(&format!("sso-session {s}"))
                 .and_then(|x| x.get("sso_start_url"))
                 .cloned()
-                .ok_or_else(|| format!("sso-session `{s}` (profile `{p}`) names no sso_start_url"))?;
+                .ok_or_else(|| {
+                    format!("sso-session `{s}` (profile `{p}`) names no sso_start_url")
+                })?;
             return Ok(SsoKey::Session {
                 name: s.clone(),
                 start_url,
@@ -112,7 +111,9 @@ pub fn sso_key(ini: &Ini, profile: &str) -> Result<SsoKey, String> {
             _ => return Ok(SsoKey::NotSso),
         }
     }
-    Err(format!("profile `{profile}`: source_profile chain deeper than 8"))
+    Err(format!(
+        "profile `{profile}`: source_profile chain deeper than 8"
+    ))
 }
 
 #[must_use]
@@ -125,7 +126,10 @@ pub fn cache_file(key: &SsoKey) -> Option<String> {
     let digest = sha1::Sha1::digest(input.as_bytes());
     Some(format!(
         "{}.json",
-        digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
     ))
 }
 
@@ -138,6 +142,61 @@ pub fn token_expiry(cache_json: &str) -> Result<DateTime<Utc>, String> {
     DateTime::parse_from_rfc3339(t)
         .map(|t| t.with_timezone(&Utc))
         .map_err(|e| format!("expiresAt `{t}`: {e}"))
+}
+
+#[must_use]
+pub fn effective_expiry(
+    cache_json: &str,
+    file: &str,
+    token: DateTime<Utc>,
+    export: &dyn Fn() -> Result<Option<DateTime<Utc>>, String>,
+) -> (DateTime<Utc>, String) {
+    let at_token = (
+        token,
+        format!("~/.aws/sso/cache/{file} expiresAt (access token)"),
+    );
+    let Ok(v) = serde_json::from_str::<Value>(cache_json) else {
+        return at_token;
+    };
+    let ts = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&Utc))
+    };
+    let refreshable = v
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .is_some_and(|r| !r.is_empty());
+    let Some(registration) = ts("registrationExpiresAt").filter(|_| refreshable) else {
+        return at_token;
+    };
+    let session = ts("sessionExpiry")
+        .map(|t| {
+            (
+                t,
+                format!("~/.aws/sso/cache/{file} sessionExpiry (SSO session end, refreshToken)"),
+            )
+        })
+        .or_else(|| {
+            export().ok().flatten().filter(|t| *t > token).map(|t| {
+                (
+                    t,
+                    "aws configure export-credentials Expiration after a refresh (refreshToken)"
+                        .to_string(),
+                )
+            })
+        });
+    match session {
+        None => at_token,
+        Some((t, source)) if t <= registration => (t, source),
+        Some(_) => (
+            registration,
+            format!(
+                "~/.aws/sso/cache/{file} registrationExpiresAt (client registration, refreshToken)"
+            ),
+        ),
+    }
 }
 
 pub fn export_expiry(export_json: &str) -> Result<Option<DateTime<Utc>>, String> {
@@ -264,11 +323,15 @@ pub fn expiry(profile: Option<&str>, src: &Sources<'_>) -> Expiry {
             ));
         };
         return match token_expiry(&text) {
-            Ok(t) => Expiry::At {
-                profile: profile.into(),
-                expires: micro(t),
-                source: format!("~/.aws/sso/cache/{file} expiresAt"),
-            },
+            Ok(t) => {
+                let export = || (src.export)(profile).and_then(|x| export_expiry(&x));
+                let (at, source) = effective_expiry(&text, &file, t, &export);
+                Expiry::At {
+                    profile: profile.into(),
+                    expires: micro(at),
+                    source,
+                }
+            }
             Err(e) => blind(format!("~/.aws/sso/cache/{file}: {e}")),
         };
     }
@@ -326,7 +389,9 @@ pub fn judge(
         Expiry::Blind { profile, reason } => {
             let reason = format!(
                 "{what}: the credential expiry of AWS profile {} is unreadable: {reason}",
-                profile.as_deref().map_or_else(|| "?".into(), |p| format!("`{p}`"))
+                profile
+                    .as_deref()
+                    .map_or_else(|| "?".into(), |p| format!("`{p}`"))
             );
             match cfg.blind {
                 OnBlind::Refuse => Preflight::Refused {
@@ -429,9 +494,7 @@ pub fn resolve(
             profile: String::new(),
             source: format!("the kubeconfig exec `{command}` is not an AWS credential"),
         },
-        KubeAuth::Aws { profile } => {
-            host(profile.clone().or(env_profile).as_deref())
-        }
+        KubeAuth::Aws { profile } => host(profile.clone().or(env_profile).as_deref()),
     }
 }
 
@@ -448,5 +511,10 @@ pub fn preflight(
     }
     let auth = kube_auth(&read_kubeconfigs(&kubeconfig_paths(kubeconfig)), context);
     let env_profile = std::env::var("AWS_PROFILE").ok().filter(|p| !p.is_empty());
-    judge(cfg, resolve(cfg, &auth, env_profile, &host_expiry), planned_end, what)
+    judge(
+        cfg,
+        resolve(cfg, &auth, env_profile, &host_expiry),
+        planned_end,
+        what,
+    )
 }

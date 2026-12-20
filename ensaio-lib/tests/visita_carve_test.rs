@@ -2596,3 +2596,196 @@ fn the_lease_records_the_extend_policy_in_force() {
     assert_eq!(o["metadata"]["annotations"][extend::MAX_TOTAL], "12h");
     assert!(o["metadata"]["annotations"].get(lease::PARAMS).is_none());
 }
+
+struct Elsewhere<'a> {
+    c: &'a Cluster,
+    run_dir: PathBuf,
+    fire: RefCell<Option<Box<dyn FnOnce(&Cluster, &std::path::Path)>>>,
+}
+
+impl Runner for Elsewhere<'_> {
+    fn run(&self, argv: &[String]) -> Exec {
+        if extend::read_hold(&self.run_dir).is_some()
+            && let Some(f) = self.fire.borrow_mut().take()
+        {
+            f(self.c, &self.run_dir);
+        }
+        self.c.run(argv)
+    }
+}
+
+fn copied_plan(run_dir: &std::path::Path, tag: &str) -> PathBuf {
+    let plan = lease::read_plan(run_dir).unwrap();
+    let other = lease::run_dir(&scratch(tag), &plan.run);
+    lease::write_plan(&other, &plan).unwrap();
+    other
+}
+
+fn followed_run(
+    tag: &str,
+    run_id: &str,
+    cap: Duration,
+    fire: Box<dyn FnOnce(&Cluster, &std::path::Path)>,
+) -> (
+    Cluster,
+    PathBuf,
+    ensaio::visita::VisitaReport,
+    chrono::DateTime<chrono::Utc>,
+) {
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns") (:wait "300ms")"#);
+    let run_dir = lease::run_dir(&scratch(tag), run_id);
+    let started = chrono::Utc::now();
+    let report = {
+        let r = Elsewhere {
+            c: &c,
+            run_dir: run_dir.clone(),
+            fire: RefCell::new(Some(fire)),
+        };
+        let ev = Evidence::open(&run_dir).unwrap();
+        let env = OperatorEnvironment::new(Operator::new(&r, &ev, None))
+            .with_run(run_id)
+            .with_lease(lease_req(&s, "alice", run_id, Duration::from_secs(1)))
+            .with_plan(run_dir.clone(), plan_for(&s, run_id, Value::Null))
+            .with_deadline_follow(cap, "alice")
+            .with_hold_poll(Duration::from_millis(20));
+        run(&s, &env).unwrap()
+    };
+    (c, run_dir, report, started)
+}
+
+fn held_patch_of(run_dir: &std::path::Path) -> Value {
+    let line = mutation(run_dir, "extend:deadline:held");
+    let argv = line["argv"].as_array().unwrap();
+    let i = argv.iter().position(|a| a == "-p").unwrap();
+    serde_json::from_str(argv[i + 1].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn a_running_wait_holds_until_a_deadline_granted_on_the_lease_from_another_machine() {
+    let until = std::rc::Rc::new(RefCell::new(String::new()));
+    let seen = until.clone();
+    let (c, run_dir, r, _) = followed_run(
+        "follow",
+        "carve-follow",
+        12 * H,
+        Box::new(move |c, run_dir| {
+            let laptop = copied_plan(run_dir, "laptop");
+            let t = chrono::Utc::now() + chrono::Duration::milliseconds(2500);
+            let rep = extend_run(c, &laptop, Ask::Until(t), 12 * H, false).unwrap();
+            *seen.borrow_mut() = rep.until;
+        }),
+    );
+    let until = until.borrow().clone();
+    assert!(!until.is_empty(), "the remote extend never fired");
+    assert_eq!(
+        r.receipt.verdict,
+        CertVerdict::Certified,
+        "{:#?}",
+        r.restore
+    );
+    let t = chrono::DateTime::parse_from_rfc3339(&until).unwrap();
+    assert!(
+        chrono::Utc::now() >= t,
+        "the wait undid before the granted {until}"
+    );
+    let wait = r.steps.iter().find(|x| x.step == "wait 300ms").unwrap();
+    assert!(
+        wait.outcome.starts_with("ok, extended to"),
+        "{}",
+        wait.outcome
+    );
+    let p = held_patch_of(&run_dir);
+    assert_eq!(p["metadata"]["annotations"][extend::HELD], until);
+    assert!(p["metadata"]["annotations"][extend::HELD_REFUSED].is_null());
+    assert_eq!(c.count("Lease"), 0);
+}
+
+#[test]
+fn a_deadline_the_running_wait_refuses_never_extends_it() {
+    let (_, run_dir, r, started) = followed_run(
+        "follow-refused",
+        "carve-follow-no",
+        H,
+        Box::new(|c, _| {
+            let mut l = c.get("lab", "Lease", "visita-carve-follow-no").unwrap();
+            l["metadata"]["annotations"][extend::DEADLINE] = json!(lease::micro(
+                chrono::Utc::now() + chrono::Duration::hours(2)
+            ));
+            c.put("lab", l);
+        }),
+    );
+    assert!(
+        chrono::Utc::now() - started < chrono::Duration::seconds(5),
+        "a refused deadline held the wait"
+    );
+    let wait = r.steps.iter().find(|x| x.step == "wait 300ms").unwrap();
+    assert_eq!(wait.outcome, "ok");
+    let p = held_patch_of(&run_dir);
+    let why = p["metadata"]["annotations"][extend::HELD_REFUSED]
+        .as_str()
+        .unwrap();
+    assert!(why.contains("extend.maxTotal"), "{why}");
+}
+
+#[test]
+fn extend_reports_whether_a_live_holder_honoured_the_deadline() {
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(
+        &c,
+        &s,
+        "ack",
+        "carve-ack",
+        Duration::from_secs(600),
+        Value::Null,
+    );
+    let r = extend_run(&c, &run_dir, Ask::By(H), 12 * H, false).unwrap();
+    let plan = lease::read_plan(&run_dir).unwrap();
+    let ev = Evidence::open(&run_dir.join("ack")).unwrap();
+    let env = OperatorEnvironment::new(Operator::new(&c, &ev, None))
+        .with_plan(run_dir.clone(), plan.clone());
+    let poll = Duration::from_millis(10);
+    let wait = Duration::from_millis(60);
+    assert!(matches!(
+        env.await_holder(&plan, &r.until, wait, poll),
+        extend::HolderAck::NoLiveHolder { .. }
+    ));
+    let mut l = c.get("lab", "Lease", "visita-carve-ack").unwrap();
+    l["metadata"]["annotations"][extend::HELD] = json!("2000-01-01T00:00:00.000000Z");
+    c.put("lab", l.clone());
+    assert!(matches!(
+        env.await_holder(&plan, &r.until, wait, poll),
+        extend::HolderAck::NoLiveHolder { .. }
+    ));
+    l["metadata"]["annotations"][extend::HELD] = json!(r.until);
+    c.put("lab", l.clone());
+    assert_eq!(
+        env.await_holder(&plan, &r.until, wait, poll),
+        extend::HolderAck::HeldByRunningWait {
+            until: r.until.clone()
+        }
+    );
+    l["metadata"]["annotations"][extend::HELD_REFUSED] = json!("refused: stop window");
+    c.put("lab", l);
+    assert!(matches!(
+        env.await_holder(&plan, &r.until, wait, poll),
+        extend::HolderAck::RefusedByRunningWait { .. }
+    ));
+}
+
+#[test]
+fn an_extend_allowed_past_node_expiry_says_so_on_the_lease_for_the_running_wait() {
+    let now = chrono::Utc::now();
+    let until = now + chrono::Duration::hours(1);
+    let live = json!({});
+    let allowed = extend::lease_patch(until, now, lease::Renewal::Fixed, &live, true);
+    assert_eq!(
+        allowed["metadata"]["annotations"][extend::ALLOW_NODE_EXPIRY],
+        "true"
+    );
+    let strict = extend::lease_patch(until, now, lease::Renewal::Fixed, &live, false);
+    assert!(strict["metadata"]["annotations"][extend::ALLOW_NODE_EXPIRY].is_null());
+    assert!(extend::allows_node_expiry(&allowed));
+    assert!(!extend::allows_node_expiry(&strict));
+}

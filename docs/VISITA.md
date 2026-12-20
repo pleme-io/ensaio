@@ -227,7 +227,10 @@ windows:
   dir: ~/.local/state/guardrail/windows.d   # default $XDG_STATE_HOME/guardrail/windows.d
 extend:
   maxTotal: 12h                  # default; latest hold end, measured from the lease's acquireTime
-  poll: 30s                      # default; how often a running :wait re-reads hold.json
+  poll: 30s                      # default; how often a running :wait re-reads hold.json and the Lease deadline
+  follow:
+    enabled: true                # default; a running :wait holds to the Lease's granted deadline
+  ackWait: 75s                   # default; how long extend waits for the running wait's ack
 kubectl:
   clientValidation: true         # false adds --validate=false to creates (an apiserver without OpenAPI, e.g. engenho)
 operator: alice                  # default $USER
@@ -379,7 +382,20 @@ counts from the lease's `acquireTime`. Writes go to `<run>/extend-<ts>/steps.jso
 (`extend:lease`, `extend:nodepool:<name>`, `mutates: true`) and `extend.json`.
 The reaper needs nothing new: it deletes the lease and the pools by their
 recorded uids, which a patch does not change. `--run` reaps at once; the sweep
-waits for the new expiry. Exit 0 = extended, 1 = refused.
+waits for the new expiry. Exit 0 = extended and held, 1 = refused, 2 = granted
+but no live holder acknowledged it.
+
+**The running wait follows the Lease.** The grant lives on the Lease
+(`deadline`), not only in the local `hold.json`, so an extend from another
+machine reaches the run. Every `extend.poll` the running `:wait` reads the
+Lease; a deadline later than its own end is re-checked by the holder under the
+same bounds (`extend.maxTotal`, node expiry unless the grant carried
+`extend-allow-node-expiry`, pool budgets, stop windows). The holder then
+acknowledges on the Lease: `deadline-held` (the deadline it answered) and
+`deadline-held-refused` (the reason, when it keeps its own end). `extend`
+waits `extend.ackWait` for that ack and reports `held-by-running-wait`,
+`refused-by-running-wait` or `no-live-holder`. A refused deadline never
+extends the wait. Off: `extend.follow.enabled: false`.
 
 **In-cluster request.** A running run also answers an
 `ensaio.pleme.io/extend-request: <RFC3339>` annotation on its Lease (written by

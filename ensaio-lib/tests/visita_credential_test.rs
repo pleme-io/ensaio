@@ -143,15 +143,13 @@ fn an_unreadable_cache_is_blind_and_blind_refuses_by_default() {
     let cache = |_: &str| None;
     let e = credential::expiry(Some("lab-admin"), &sources_with(&cache, &no_export));
     assert!(matches!(e, Expiry::Blind { .. }), "{e:?}");
-    let p = credential::judge(
-        &CredentialPreflight::default(),
-        e,
-        Utc::now(),
-        "the run",
-    );
+    let p = credential::judge(&CredentialPreflight::default(), e, Utc::now(), "the run");
     let reason = p.refusal().expect("blind refuses").to_string();
     assert!(reason.contains("unreadable"), "{reason}");
-    assert!(reason.contains("aws sso login --profile lab-admin"), "{reason}");
+    assert!(
+        reason.contains("aws sso login --profile lab-admin"),
+        "{reason}"
+    );
 }
 
 #[test]
@@ -173,8 +171,10 @@ fn a_non_sso_profile_reads_export_credentials_expiration() {
     let cache = |_: &str| None;
     let export = |p: &str| {
         assert_eq!(p, "static");
-        Ok(json!({"Version": 1, "AccessKeyId": "x", "Expiration": "2026-12-20T05:00:00Z"})
-            .to_string())
+        Ok(
+            json!({"Version": 1, "AccessKeyId": "x", "Expiration": "2026-12-20T05:00:00Z"})
+                .to_string(),
+        )
     };
     let e = credential::expiry(Some("static"), &sources_with(&cache, &export));
     assert!(
@@ -240,7 +240,12 @@ fn the_profile_is_the_one_the_kubeconfig_exec_uses() {
         KubeAuth::NoExec
     );
     assert!(matches!(
-        kube_auth(&[kubeconfig(json!({"exec": {"command": "kubelogin", "args": ["get-token"]}}))], "lab"),
+        kube_auth(
+            &[kubeconfig(
+                json!({"exec": {"command": "kubelogin", "args": ["get-token"]}})
+            )],
+            "lab"
+        ),
         KubeAuth::OtherExec { .. }
     ));
     assert!(matches!(
@@ -302,4 +307,114 @@ fn an_aws_exec_without_a_profile_falls_back_to_aws_profile_then_blind() {
         },
     );
     assert!(matches!(blind, Expiry::Blind { profile: None, .. }));
+}
+
+fn refreshable(expires: &str, registration: &str, session: Option<&str>) -> String {
+    let mut v = json!({"startUrl": "https://lab.example/session", "accessToken": "x",
+        "expiresAt": expires, "refreshToken": "r", "clientId": "c", "clientSecret": "s",
+        "registrationExpiresAt": registration});
+    if let Some(s) = session {
+        v["sessionExpiry"] = json!(s);
+    }
+    v.to_string()
+}
+
+#[test]
+fn a_refreshable_token_is_judged_by_the_sso_session_end_not_the_access_token() {
+    let cache = |f: &str| {
+        (f == SESSION_FILE).then(|| {
+            refreshable(
+                "2026-12-20T03:00:00Z",
+                "2027-03-01T00:00:00Z",
+                Some("2026-12-20T10:00:00Z"),
+            )
+        })
+    };
+    let e = credential::expiry(Some("lab-admin"), &sources_with(&cache, &no_export));
+    match &e {
+        Expiry::At {
+            expires, source, ..
+        } => {
+            assert_eq!(at(expires), at("2026-12-20T10:00:00Z"));
+            assert!(source.contains("sessionExpiry"), "{source}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let hold = credential::judge(
+        &CredentialPreflight::default(),
+        e.clone(),
+        at("2026-12-20T04:30:00Z"),
+        "the run",
+    );
+    assert!(matches!(hold, Preflight::Clear { .. }), "{hold:?}");
+    let past = credential::judge(
+        &CredentialPreflight::default(),
+        e,
+        at("2026-12-20T09:50:00Z"),
+        "the run",
+    );
+    assert!(past.refusal().unwrap().contains("sessionExpiry"));
+}
+
+#[test]
+fn a_refreshable_token_with_no_session_end_reads_the_export_after_a_refresh() {
+    let cache = |f: &str| {
+        (f == SESSION_FILE)
+            .then(|| refreshable("2026-12-20T03:00:00Z", "2027-03-01T00:00:00Z", None))
+    };
+    let export = |_: &str| Ok(json!({"Expiration": "2026-12-20T08:00:00Z"}).to_string());
+    let e = credential::expiry(Some("lab-admin"), &sources_with(&cache, &export));
+    match e {
+        Expiry::At {
+            expires, source, ..
+        } => {
+            assert_eq!(at(&expires), at("2026-12-20T08:00:00Z"));
+            assert!(source.contains("export-credentials"), "{source}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_token_with_no_refresh_or_a_registration_ending_first_keeps_the_short_expiry() {
+    let plain = |f: &str| (f == SESSION_FILE).then(|| token("2026-12-20T03:00:00Z"));
+    let export = |_: &str| Ok(json!({"Expiration": "2026-12-20T08:00:00Z"}).to_string());
+    match credential::expiry(Some("lab-admin"), &sources_with(&plain, &export)) {
+        Expiry::At {
+            expires, source, ..
+        } => {
+            assert_eq!(at(&expires), at("2026-12-20T03:00:00Z"));
+            assert!(source.contains("access token"), "{source}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let short_reg = |f: &str| {
+        (f == SESSION_FILE).then(|| {
+            refreshable(
+                "2026-12-20T03:00:00Z",
+                "2026-12-20T04:00:00Z",
+                Some("2026-12-20T10:00:00Z"),
+            )
+        })
+    };
+    let e = credential::expiry(Some("lab-admin"), &sources_with(&short_reg, &no_export));
+    match &e {
+        Expiry::At {
+            expires, source, ..
+        } => {
+            assert_eq!(at(expires), at("2026-12-20T04:00:00Z"));
+            assert!(source.contains("registrationExpiresAt"), "{source}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        credential::judge(
+            &CredentialPreflight::default(),
+            e,
+            at("2026-12-20T05:30:00Z"),
+            "the run"
+        )
+        .refusal()
+        .is_some()
+    );
 }

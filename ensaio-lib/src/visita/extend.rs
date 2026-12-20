@@ -18,6 +18,9 @@ pub const GRANTED: &str = "ensaio.pleme.io/extend-granted";
 pub const REFUSED: &str = "ensaio.pleme.io/extend-refused";
 pub const REQUESTS: &str = "ensaio.pleme.io/extend-requests";
 pub const MAX_TOTAL: &str = "ensaio.pleme.io/extend-max-total";
+pub const ALLOW_NODE_EXPIRY: &str = "ensaio.pleme.io/extend-allow-node-expiry";
+pub const HELD: &str = "ensaio.pleme.io/deadline-held";
+pub const HELD_REFUSED: &str = "ensaio.pleme.io/deadline-held-refused";
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -212,6 +215,80 @@ pub struct ExtendReport {
     pub lease: String,
     pub pools: Vec<PoolExtended>,
     pub nodes: Vec<NodeExpiry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder: Option<HolderAck>,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(
+    tag = "holder",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum HolderAck {
+    HeldByRunningWait { until: String },
+    RefusedByRunningWait { until: String, reason: String },
+    NoLiveHolder { until: String, waited: String },
+}
+
+impl std::fmt::Display for HolderAck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HeldByRunningWait { until } => {
+                write!(
+                    f,
+                    "held-by-running-wait: the running wait holds until {until}"
+                )
+            }
+            Self::RefusedByRunningWait { until, reason } => write!(
+                f,
+                "refused-by-running-wait: the running wait keeps its own end, not {until}: {reason}"
+            ),
+            Self::NoLiveHolder { until, waited } => write!(
+                f,
+                "no-live-holder: no running wait acknowledged {until} within {waited}; the run may undo at its own end"
+            ),
+        }
+    }
+}
+
+#[must_use]
+pub fn granted(lease: &Value) -> Option<(&str, DateTime<Utc>)> {
+    let raw = annotation(lease, DEADLINE)?;
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|t| (raw, t.with_timezone(&Utc)))
+}
+
+#[must_use]
+pub fn allows_node_expiry(lease: &Value) -> bool {
+    annotation(lease, ALLOW_NODE_EXPIRY) == Some("true")
+}
+
+#[must_use]
+pub fn answered_deadline(lease: &Value) -> Option<&str> {
+    annotation(lease, HELD)
+}
+
+#[must_use]
+pub fn held_patch(deadline: &str, refusal: Option<&str>) -> Value {
+    json!({"metadata": {"annotations": {HELD: deadline, HELD_REFUSED: refusal}}})
+}
+
+#[must_use]
+pub fn holder_ack(lease: &Value, until: &str) -> Option<HolderAck> {
+    if annotation(lease, HELD) != Some(until) {
+        return None;
+    }
+    Some(match annotation(lease, HELD_REFUSED) {
+        Some(reason) => HolderAck::RefusedByRunningWait {
+            until: until.into(),
+            reason: reason.into(),
+        },
+        None => HolderAck::HeldByRunningWait {
+            until: until.into(),
+        },
+    })
 }
 
 pub fn deadline(
@@ -350,13 +427,18 @@ pub fn lease_patch(
     now: DateTime<Utc>,
     renewal: lease::Renewal,
     live: &Value,
+    allow_node_expiry: bool,
 ) -> Value {
     let expires = match renewal {
         lease::Renewal::Fixed => until,
         lease::Renewal::Renewing => lease::expires_at(live).map_or(until, |e| e.min(until)),
     };
     json!({
-        "metadata": {"annotations": {lease::EXPIRES: micro(expires), DEADLINE: micro(until)}},
+        "metadata": {"annotations": {
+            lease::EXPIRES: micro(expires),
+            DEADLINE: micro(until),
+            ALLOW_NODE_EXPIRY: allow_node_expiry.then_some("true"),
+        }},
         "spec": {"renewTime": micro(now)},
     })
 }

@@ -221,6 +221,8 @@ pub struct OperatorEnvironment<'a> {
     credential_gate: Option<CredentialGate<'a>>,
     extend_requests: Option<(Duration, String)>,
     request_seen: RefCell<Option<Instant>>,
+    follow: Option<(Duration, String)>,
+    follow_seen: RefCell<Option<Instant>>,
 }
 
 pub type CredentialGate<'a> = Box<dyn Fn(chrono::DateTime<chrono::Utc>) -> Option<String> + 'a>;
@@ -262,12 +264,20 @@ impl<'a> OperatorEnvironment<'a> {
             credential_gate: None,
             extend_requests: None,
             request_seen: RefCell::new(None),
+            follow: None,
+            follow_seen: RefCell::new(None),
         }
     }
 
     #[must_use]
     pub fn with_extend_requests(mut self, cap: Duration, operator: &str) -> Self {
         self.extend_requests = Some((cap, operator.to_string()));
+        self
+    }
+
+    #[must_use]
+    pub fn with_deadline_follow(mut self, cap: Duration, operator: &str) -> Self {
+        self.follow = Some((cap, operator.to_string()));
         self
     }
 
@@ -1766,9 +1776,7 @@ impl<'a> OperatorEnvironment<'a> {
             | Action::Signal { .. }
             | Action::AwsFis { .. }
             | Action::Ec2ForceStop { .. } => self.place_fault(step, a),
-            Action::InClusterReaper { context, reaper } => {
-                self.place_reaper(step, context, reaper)
-            }
+            Action::InClusterReaper { context, reaper } => self.place_reaper(step, context, reaper),
         }
     }
 

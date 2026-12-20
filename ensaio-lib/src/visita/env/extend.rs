@@ -48,6 +48,7 @@ impl OperatorEnvironment<'_> {
                 .note(&serde_json::json!({"at": now(), "hold": "unwritten", "error": e}));
         }
         loop {
+            let _ = self.follow_deadline();
             self.tick();
             if let Some(why) = self.guard_tripped() {
                 return Err(why);
@@ -58,6 +59,126 @@ impl OperatorEnvironment<'_> {
                 return Ok(end);
             }
             self.sleep_slice(left, Instant::now() + left.min(self.hold_poll));
+        }
+    }
+
+    fn lease_object(r: &lease::LeaseRef) -> ObjectRef {
+        ObjectRef {
+            api_version: "coordination.k8s.io/v1".into(),
+            kind: "Lease".into(),
+            name: r.name.clone(),
+            uid: r.uid.clone(),
+        }
+    }
+
+    pub fn follow_deadline(&self) -> Option<Answer> {
+        let (cap, operator) = self.follow.clone()?;
+        if self
+            .follow_seen
+            .borrow()
+            .is_some_and(|t| t.elapsed() < self.hold_poll)
+        {
+            return None;
+        }
+        *self.follow_seen.borrow_mut() = Some(Instant::now());
+        let (r, _) = self.lease.borrow().clone()?;
+        let mut plan = self.plan.borrow().as_ref().map(|(_, p)| p.clone())?;
+        plan.lease = Some(r.clone());
+        let live = self
+            .read_object(
+                "extend:deadline:read",
+                &r.context,
+                &r.namespace,
+                &Self::lease_object(&r),
+            )
+            .ok()
+            .flatten()?;
+        let (raw, want) = extend::granted(&live)?;
+        let raw = raw.to_string();
+        if extend::answered_deadline(&live) == Some(raw.as_str()) {
+            return None;
+        }
+        let answer = if self.hold_until().is_some_and(|h| h >= want) {
+            Answer::Granted(raw.clone())
+        } else {
+            match self.extend(
+                &plan,
+                Ask::Until(want),
+                cap,
+                extend::allows_node_expiry(&live),
+                &operator,
+            ) {
+                Ok(report) => Answer::Granted(report.until),
+                Err(ExtendError::Refused(why)) => Answer::Refused(why.to_string()),
+                Err(ExtendError::Failed(e)) => {
+                    self.op.evidence().note(&serde_json::json!({
+                        "at": now(), "deadline": raw, "follow": "deferred", "error": e,
+                    }));
+                    return None;
+                }
+            }
+        };
+        let refusal = match &answer {
+            Answer::Granted(_) => None,
+            Answer::Refused(why) => Some(why.as_str()),
+        };
+        let wrote = self.act(
+            "extend:deadline:held",
+            &Verb::MergePatch {
+                context: r.context.clone(),
+                namespace: r.namespace.clone(),
+                resource: "leases.coordination.k8s.io".into(),
+                name: r.name.clone(),
+                patch: extend::held_patch(&raw, refusal).to_string(),
+                subresource: None,
+            },
+        );
+        self.op.evidence().note(&serde_json::json!({
+            "at": now(), "deadline": raw,
+            "follow": if refusal.is_some() { "refused" } else { "held" },
+            "detail": refusal,
+            "recorded": wrote.as_ref().map_or_else(|e| e.clone(), |_| "ok".into()),
+        }));
+        Some(answer)
+    }
+
+    #[must_use]
+    pub fn await_holder(
+        &self,
+        plan: &RunPlan,
+        until: &str,
+        timeout: Duration,
+        poll: Duration,
+    ) -> extend::HolderAck {
+        let start = Instant::now();
+        let none = || extend::HolderAck::NoLiveHolder {
+            until: until.into(),
+            waited: humantime::format_duration(Duration::from_secs(start.elapsed().as_secs()))
+                .to_string(),
+        };
+        let Some(r) = &plan.lease else {
+            return none();
+        };
+        loop {
+            match self.read_object(
+                "extend:holder:read",
+                &r.context,
+                &r.namespace,
+                &Self::lease_object(r),
+            ) {
+                Ok(None) => return none(),
+                Ok(Some(live)) => {
+                    if let Some(a) = extend::holder_ack(&live, until) {
+                        return a;
+                    }
+                }
+                Err(_) => {}
+            }
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return none();
+            }
+            std::thread::sleep(poll.max(Duration::from_millis(10)).min(left));
         }
     }
 
@@ -288,7 +409,8 @@ impl OperatorEnvironment<'_> {
                 namespace: r.namespace.clone(),
                 resource: "leases.coordination.k8s.io".into(),
                 name: r.name.clone(),
-                patch: extend::lease_patch(until, Utc::now(), renewal, &live).to_string(),
+                patch: extend::lease_patch(until, Utc::now(), renewal, &live, allow_node_expiry)
+                    .to_string(),
                 subresource: None,
             },
         )?;
@@ -324,6 +446,7 @@ impl OperatorEnvironment<'_> {
             lease: r.name.clone(),
             pools: extended,
             nodes,
+            holder: None,
         };
         self.op
             .evidence()

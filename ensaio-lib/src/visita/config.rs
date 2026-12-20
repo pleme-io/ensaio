@@ -448,7 +448,9 @@ impl Default for Hazard {
 pub struct ExtendPolicy {
     pub max_total: String,
     pub poll: String,
-    pub requests: ExtendRequests,
+    pub requests: EnabledByDefault,
+    pub follow: EnabledByDefault,
+    pub ack_wait: String,
 }
 
 impl Default for ExtendPolicy {
@@ -456,18 +458,20 @@ impl Default for ExtendPolicy {
         Self {
             max_total: "12h".into(),
             poll: "30s".into(),
-            requests: ExtendRequests::default(),
+            requests: EnabledByDefault::default(),
+            follow: EnabledByDefault::default(),
+            ack_wait: "75s".into(),
         }
     }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-pub struct ExtendRequests {
+pub struct EnabledByDefault {
     pub enabled: bool,
 }
 
-impl Default for ExtendRequests {
+impl Default for EnabledByDefault {
     fn default() -> Self {
         Self { enabled: true }
     }
@@ -482,6 +486,11 @@ impl ExtendPolicy {
     #[must_use]
     pub fn poll_every(&self) -> std::time::Duration {
         humantime::parse_duration(&self.poll).unwrap_or(std::time::Duration::from_secs(30))
+    }
+
+    #[must_use]
+    pub fn ack_wait(&self) -> std::time::Duration {
+        humantime::parse_duration(&self.ack_wait).unwrap_or(std::time::Duration::from_secs(75))
     }
 }
 
@@ -609,6 +618,7 @@ impl VisitaConfig {
         for (k, v) in [
             ("extend.maxTotal", &self.extend.max_total),
             ("extend.poll", &self.extend.poll),
+            ("extend.ackWait", &self.extend.ack_wait),
             ("reaper.every", &self.reaper.every),
             ("reaper.acquireGrace", &self.reaper.acquire_grace),
             ("reaper.inCluster.grace", &self.reaper.in_cluster.grace),
