@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::{OperatorEnvironment, list_items};
 use crate::visita::command::{Verb, now};
 use crate::visita::extend::{
-    self, Ask, ExtendError, ExtendReport, NODECLAIM_RESOURCE, NODEPOOL_LABEL, NodeExpiry,
+    self, Answer, Ask, ExtendError, ExtendReport, NODECLAIM_RESOURCE, NODEPOOL_LABEL, NodeExpiry,
     PoolExtended, Refusal,
 };
 use crate::visita::lease::{self, RunPlan, micro};
@@ -59,6 +59,65 @@ impl OperatorEnvironment<'_> {
             }
             self.sleep_slice(left, Instant::now() + left.min(self.hold_poll));
         }
+    }
+
+    pub fn answer_extend_request(&self) -> Option<Answer> {
+        let (cap, operator) = self.extend_requests.clone()?;
+        if self
+            .request_seen
+            .borrow()
+            .is_some_and(|t| t.elapsed() < self.hold_poll)
+        {
+            return None;
+        }
+        *self.request_seen.borrow_mut() = Some(Instant::now());
+        let (r, _) = self.lease.borrow().clone()?;
+        let mut plan = self.plan.borrow().as_ref().map(|(_, p)| p.clone())?;
+        plan.lease = Some(r.clone());
+        let o = ObjectRef {
+            api_version: "coordination.k8s.io/v1".into(),
+            kind: "Lease".into(),
+            name: r.name.clone(),
+            uid: r.uid.clone(),
+        };
+        let live = self
+            .read_object("extend:request:read", &r.context, &r.namespace, &o)
+            .ok()
+            .flatten()?;
+        let request = extend::pending_request(&live)?.to_string();
+        let answer = match extend::parse_request(&request) {
+            Err(why) => Answer::Refused(why),
+            Ok(t) => match self.extend(&plan, Ask::Until(t), cap, false, &operator) {
+                Ok(report) => Answer::Granted(report.until),
+                Err(ExtendError::Refused(why)) => Answer::Refused(why.to_string()),
+                Err(ExtendError::Failed(e)) => {
+                    self.op.evidence().note(&serde_json::json!({
+                        "at": now(), "extendRequest": request, "answer": "deferred", "error": e,
+                    }));
+                    return None;
+                }
+            },
+        };
+        let wrote = self.act(
+            "extend:request:answer",
+            &Verb::MergePatch {
+                context: r.context.clone(),
+                namespace: r.namespace.clone(),
+                resource: "leases.coordination.k8s.io".into(),
+                name: r.name.clone(),
+                patch: extend::answer_patch(&request, &answer).to_string(),
+                subresource: None,
+            },
+        );
+        let (word, detail) = match &answer {
+            Answer::Granted(u) => ("granted", u.as_str()),
+            Answer::Refused(w) => ("refused", w.as_str()),
+        };
+        self.op.evidence().note(&serde_json::json!({
+            "at": now(), "extendRequest": request, "answer": word, "detail": detail,
+            "recorded": wrote.as_ref().map_or_else(|e| e.clone(), |_| "ok".into()),
+        }));
+        Some(answer)
     }
 
     fn live_pools(&self, plan: &RunPlan) -> Result<Vec<(LivePool, Value)>, String> {

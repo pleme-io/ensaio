@@ -2249,16 +2249,24 @@ fn the_in_cluster_reaper_is_placed_owned_by_its_namespace_and_its_inverse_remove
         .find(|f| f.name == ensaio::visita::incluster::FIXTURE)
         .unwrap();
     ensaio::EnsaioEnvironment::place_fixture(&env, f).unwrap();
-    let home = c.get("", "Namespace", &r.plan.home).expect("home namespace");
+    let home = c
+        .get("", "Namespace", &r.plan.home)
+        .expect("home namespace");
     let uid = home["metadata"]["uid"].as_str().unwrap().to_string();
-    let role = c.get("", "ClusterRole", &r.plan.cluster_role).expect("cluster role");
+    let role = c
+        .get("", "ClusterRole", &r.plan.cluster_role)
+        .expect("cluster role");
     assert_eq!(role["metadata"]["ownerReferences"][0]["uid"], uid.as_str());
     let binding = c
         .get("", "ClusterRoleBinding", &r.plan.cluster_role)
         .expect("binding");
     assert_eq!(binding["subjects"][0]["namespace"], r.plan.home.as_str());
     let cm = c
-        .get(&r.plan.home, "ConfigMap", ensaio::visita::incluster::PLAN_CONFIGMAP)
+        .get(
+            &r.plan.home,
+            "ConfigMap",
+            ensaio::visita::incluster::PLAN_CONFIGMAP,
+        )
         .expect("plan configmap");
     let rendered: ensaio::visita::incluster::ReaperPlan =
         serde_json::from_str(cm["data"]["plan.json"].as_str().unwrap()).unwrap();
@@ -2278,7 +2286,12 @@ fn a_run_places_the_in_cluster_reaper_first_and_undoes_it_last() {
     let mut s = spec(CARVE_NS, r#"(:place "ns")"#);
     with_reaper(&mut s, "carve-run");
     let r = run_on(&c, &s, "incluster-run");
-    assert_eq!(r.receipt.verdict, CertVerdict::Certified, "{:#?}", r.restore);
+    assert_eq!(
+        r.receipt.verdict,
+        CertVerdict::Certified,
+        "{:#?}",
+        r.restore
+    );
     assert_eq!(
         r.placed.first().map(String::as_str),
         Some(ensaio::visita::incluster::FIXTURE)
@@ -2315,5 +2328,271 @@ fn an_extend_whose_end_outlives_the_credential_is_refused_before_any_write() {
         .with_run(&plan.run)
         .with_plan(run_dir.clone(), plan.clone())
         .with_credential_gate(Box::new(|_| None));
-    assert!(gate.extend(&plan, Ask::By(H), 12 * H, false, "alice").is_ok());
+    assert!(
+        gate.extend(&plan, Ask::By(H), 12 * H, false, "alice")
+            .is_ok()
+    );
+}
+
+fn requesting_env<'a>(
+    c: &'a Cluster,
+    ev: &'a Evidence,
+    run_dir: &std::path::Path,
+    honored: bool,
+) -> OperatorEnvironment<'a> {
+    let plan = lease::read_plan(run_dir).unwrap();
+    let env = OperatorEnvironment::new(Operator::new(c, ev, None))
+        .with_run(&plan.run)
+        .with_plan(run_dir.to_path_buf(), plan.clone())
+        .with_hold_poll(Duration::from_millis(10));
+    env.adopt_lease(plan.lease.clone().unwrap());
+    if honored {
+        env.with_extend_requests(12 * H, "alice")
+    } else {
+        env
+    }
+}
+
+fn request(c: &Cluster, lease_name: &str, raw: &str) {
+    let mut objs = c.objects.borrow_mut();
+    let l = objs
+        .get_mut(&("lab".into(), "Lease".into(), lease_name.into()))
+        .unwrap();
+    merge(
+        l,
+        &json!({"metadata": {"annotations": {extend::REQUEST: raw}}}),
+    );
+}
+
+#[test]
+fn an_in_cluster_extend_request_is_granted_and_the_lease_records_the_deadline() {
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(
+        &c,
+        &s,
+        "req-grant",
+        "carve-req",
+        Duration::from_secs(600),
+        Value::Null,
+    );
+    let ev = Evidence::open(&run_dir.join("req")).unwrap();
+    let env = requesting_env(&c, &ev, &run_dir, true);
+    let want = lease::micro(chrono::Utc::now() + chrono::Duration::hours(2));
+    request(&c, "visita-carve-req", &want);
+    let a = env.answer_extend_request().unwrap();
+    assert_eq!(a, extend::Answer::Granted(want.clone()));
+    let live = c.get("lab", "Lease", "visita-carve-req").unwrap();
+    let ann = &live["metadata"]["annotations"];
+    assert_eq!(ann[extend::GRANTED], json!(want));
+    assert_eq!(ann[extend::ANSWERED], json!(want));
+    assert_eq!(ann[extend::DEADLINE], json!(want));
+    assert!(ann.get(extend::REFUSED).is_none());
+    assert_eq!(extend::read_hold(&run_dir).map(lease::micro), Some(want));
+    std::thread::sleep(Duration::from_millis(15));
+    assert_eq!(
+        env.answer_extend_request(),
+        None,
+        "an answered request is not answered again"
+    );
+}
+
+#[test]
+fn an_in_cluster_extend_request_past_max_total_is_refused_and_the_reason_recorded() {
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(
+        &c,
+        &s,
+        "req-cap",
+        "carve-cap",
+        Duration::from_secs(600),
+        Value::Null,
+    );
+    let ev = Evidence::open(&run_dir.join("req")).unwrap();
+    let env = requesting_env(&c, &ev, &run_dir, true);
+    let hold_before = extend::read_hold(&run_dir);
+    let want = lease::micro(chrono::Utc::now() + chrono::Duration::hours(20));
+    request(&c, "visita-carve-cap", &want);
+    let a = env.answer_extend_request().unwrap();
+    let extend::Answer::Refused(why) = a else {
+        panic!("granted past the cap: {a:?}")
+    };
+    assert!(why.contains("extend.maxTotal"), "{why}");
+    let live = c.get("lab", "Lease", "visita-carve-cap").unwrap();
+    let ann = &live["metadata"]["annotations"];
+    assert_eq!(ann[extend::REFUSED], json!(why));
+    assert_eq!(ann[extend::ANSWERED], json!(want));
+    assert!(ann.get(extend::GRANTED).is_none());
+    assert!(ann.get(extend::DEADLINE).is_none());
+    assert_eq!(extend::read_hold(&run_dir), hold_before);
+}
+
+#[test]
+fn an_in_cluster_extend_request_that_is_not_a_time_is_refused_by_name() {
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(
+        &c,
+        &s,
+        "req-bad",
+        "carve-bad",
+        Duration::from_secs(600),
+        Value::Null,
+    );
+    let ev = Evidence::open(&run_dir.join("req")).unwrap();
+    let env = requesting_env(&c, &ev, &run_dir, true);
+    request(&c, "visita-carve-bad", "tomorrow");
+    let a = env.answer_extend_request().unwrap();
+    assert!(
+        matches!(&a, extend::Answer::Refused(w) if w.contains(extend::REQUEST) && w.contains("RFC3339")),
+        "{a:?}"
+    );
+}
+
+#[test]
+fn an_in_cluster_extend_request_across_a_stop_window_is_refused() {
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(
+        &c,
+        &s,
+        "req-stop",
+        "carve-rstop",
+        Duration::from_secs(600),
+        Value::Null,
+    );
+    let ev = Evidence::open(&run_dir.join("req")).unwrap();
+    let soon = chrono::Utc::now() + chrono::Duration::minutes(90);
+    let env = requesting_env(&c, &ev, &run_dir, true).with_stop_windows(vec![
+        ensaio::visita::stopwindow::StopWindow {
+            name: "soon-stop".into(),
+            cron: format!("cron({} {} * * ? *)", soon.format("%M"), soon.format("%H")),
+            duration: "15m".into(),
+            enabled: true,
+        },
+    ]);
+    request(
+        &c,
+        "visita-carve-rstop",
+        &lease::micro(chrono::Utc::now() + chrono::Duration::hours(3)),
+    );
+    let a = env.answer_extend_request().unwrap();
+    assert!(
+        matches!(&a, extend::Answer::Refused(w) if w.contains("soon-stop")),
+        "{a:?}"
+    );
+}
+
+#[test]
+fn extend_requests_configured_off_leave_the_request_unanswered() {
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(
+        &c,
+        &s,
+        "req-off",
+        "carve-off",
+        Duration::from_secs(600),
+        Value::Null,
+    );
+    let ev = Evidence::open(&run_dir.join("req")).unwrap();
+    let env = requesting_env(&c, &ev, &run_dir, false);
+    request(
+        &c,
+        "visita-carve-off",
+        &lease::micro(chrono::Utc::now() + chrono::Duration::hours(2)),
+    );
+    let writes = c.writes();
+    assert_eq!(env.answer_extend_request(), None);
+    let live = c.get("lab", "Lease", "visita-carve-off").unwrap();
+    assert!(
+        live["metadata"]["annotations"]
+            .get(extend::ANSWERED)
+            .is_none()
+    );
+    assert_eq!(c.writes(), writes);
+    let on = config(REGISTRY);
+    assert!(on.extend.requests.enabled);
+    let off = config(&format!(
+        "{REGISTRY}extend:\n  requests:\n    enabled: false\n"
+    ));
+    assert!(!off.extend.requests.enabled);
+}
+
+struct Requesting<'a> {
+    inner: &'a Cluster,
+    until: String,
+}
+
+impl Runner for Requesting<'_> {
+    fn run(&self, argv: &[String]) -> Exec {
+        let e = self.inner.run(argv);
+        if argv.get(5).map(String::as_str) == Some("create") && argv[4] == "lab" {
+            let names: Vec<String> = self
+                .inner
+                .objects
+                .borrow()
+                .keys()
+                .filter(|(_, k, _)| k == "Lease")
+                .map(|(_, _, n)| n.clone())
+                .collect();
+            for n in names {
+                request(self.inner, &n, &self.until);
+            }
+        }
+        e
+    }
+}
+
+#[test]
+fn a_running_wait_holds_to_a_granted_in_cluster_request() {
+    let c = seeded();
+    let until = chrono::Utc::now() + chrono::Duration::milliseconds(1500);
+    let r = Requesting {
+        inner: &c,
+        until: lease::micro(until),
+    };
+    let s = spec(CARVE_NS, r#"(:place "ns") (:wait "200ms")"#);
+    let run_dir = lease::run_dir(&scratch("req-run"), "carve-reqrun");
+    let ev = Evidence::open(&run_dir).unwrap();
+    let env = OperatorEnvironment::new(Operator::new(&r, &ev, None))
+        .with_run("carve-reqrun")
+        .with_lease(
+            lease_req(&s, "alice", "carve-reqrun", Duration::from_secs(600))
+                .in_force(extend::REQUESTS, "enabled"),
+        )
+        .with_plan(run_dir.clone(), plan_for(&s, "carve-reqrun", Value::Null))
+        .with_hold_poll(Duration::from_millis(20))
+        .with_extend_requests(12 * H, "alice");
+    let report = run(&s, &env).unwrap();
+    assert_eq!(
+        report.receipt.verdict,
+        CertVerdict::Certified,
+        "{:#?}",
+        report.restore
+    );
+    assert!(chrono::Utc::now() >= until);
+    let wait = report
+        .steps
+        .iter()
+        .find(|x| x.step == "wait 200ms")
+        .unwrap();
+    assert!(
+        wait.outcome.starts_with("ok, extended to"),
+        "{}",
+        wait.outcome
+    );
+}
+
+#[test]
+fn the_lease_records_the_extend_policy_in_force() {
+    let s = spec(CARVE_NS, "");
+    let o = lease_req(&s, "alice", "carve-r1", Duration::from_secs(60))
+        .in_force(extend::REQUESTS, "enabled")
+        .in_force(extend::MAX_TOTAL, "12h")
+        .object(chrono::Utc::now());
+    assert_eq!(o["metadata"]["annotations"][extend::REQUESTS], "enabled");
+    assert_eq!(o["metadata"]["annotations"][extend::MAX_TOTAL], "12h");
+    assert!(o["metadata"]["annotations"].get(lease::PARAMS).is_none());
 }

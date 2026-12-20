@@ -448,6 +448,7 @@ impl Default for Hazard {
 pub struct ExtendPolicy {
     pub max_total: String,
     pub poll: String,
+    pub requests: ExtendRequests,
 }
 
 impl Default for ExtendPolicy {
@@ -455,7 +456,20 @@ impl Default for ExtendPolicy {
         Self {
             max_total: "12h".into(),
             poll: "30s".into(),
+            requests: ExtendRequests::default(),
         }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct ExtendRequests {
+    pub enabled: bool,
+}
+
+impl Default for ExtendRequests {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -501,6 +515,8 @@ pub struct VisitaConfig {
     pub reaper: ReaperPolicy,
     pub interrupt: InterruptPolicy,
     pub credential: CredentialPreflight,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, String>,
 }
 
 pub const APP: &str = "visita";
@@ -531,6 +547,9 @@ pub struct VisitaFlags {
     #[command(flatten)]
     #[serde(skip_serializing_if = "LeaseFlags::is_empty")]
     pub lease: LeaseFlags,
+    #[arg(long = "param", value_name = "NAME=VALUE")]
+    #[serde(skip)]
+    pub params: Vec<String>,
 }
 
 #[derive(Serialize, Debug, Clone, Default, clap::Args)]

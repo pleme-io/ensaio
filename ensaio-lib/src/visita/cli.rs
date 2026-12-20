@@ -190,7 +190,9 @@ fn load(
         eprintln!("visita config: target `{name}` disabled: {}", d.reason);
     }
     let src = std::fs::read_to_string(path)?;
-    let spec = crate::load_one::<VisitaSpec>(&src)?
+    let given = super::params::flag_map(&flags.params)?;
+    let spec = super::params::load(&src, &cfg.params, &given)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?
         .relative_to(path.parent().unwrap_or_else(|| Path::new(".")));
     prepare(
         spec,
@@ -331,6 +333,9 @@ pub fn dispatch(cmd: VisitaCommand) -> anyhow::Result<i32> {
                 spec.steps.len(),
                 spec.contexts()
             );
+            for (name, b) in &spec.bound {
+                println!("param {name}={} ({})", b.value, b.from.word());
+            }
             Ok(0)
         }
         VisitaCommand::Snapshot {
@@ -486,8 +491,20 @@ pub fn dispatch(cmd: VisitaCommand) -> anyhow::Result<i32> {
                             &run_id,
                             ttl,
                         )
-                        .with_renewal(cfg.lease.renewal),
+                        .with_renewal(cfg.lease.renewal)
+                        .in_force(
+                            super::extend::REQUESTS,
+                            if cfg.extend.requests.enabled {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            },
+                        )
+                        .in_force(super::extend::MAX_TOTAL, cfg.extend.max_total.clone()),
                     );
+                    if cfg.extend.requests.enabled {
+                        env = env.with_extend_requests(cfg.extend.cap(), &operator);
+                    }
                     if cfg.reaper.enabled {
                         let argv = reaper_argv(
                             &run_id,

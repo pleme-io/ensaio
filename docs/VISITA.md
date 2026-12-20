@@ -44,6 +44,7 @@ ensaio visita extend --run <id> | --target <name> | --context <ctx>  --by <durat
 | `:preconditions` | assertion ids that gate the receipt (an A/B's "side A reproduced") |
 | `:branch-contains` | `(:repo owner/name :branch b :trunk t)` — every branch the trial pins or dispatches must contain its trunk (GitHub compare, `behind_by == 0`); read at start (refusing before anything is written) and again before each placement naming the branch |
 | `:allow`, `:settle` | diff allow-list additions; how long the restore may take to converge |
+| `:params` | `((:name n :default "v") …)`; `(:param n)` anywhere else in the form is replaced by the bound value before the spec compiles. Bound from the spec default, under `params:` in the visita config (and `--set params.n=v`), under `--param n=v` (repeatable). An override or a reference that names no declared param is refused by name. `validate` prints each bound value and its layer; the Lease carries them as `ensaio.pleme.io/params` |
 
 ## Actions and their only valid cleanups
 
@@ -379,6 +380,17 @@ counts from the lease's `acquireTime`. Writes go to `<run>/extend-<ts>/steps.jso
 The reaper needs nothing new: it deletes the lease and the pools by their
 recorded uids, which a patch does not change. `--run` reaps at once; the sweep
 waits for the new expiry. Exit 0 = extended, 1 = refused.
+
+**In-cluster request.** A running run also answers an
+`ensaio.pleme.io/extend-request: <RFC3339>` annotation on its Lease (written by
+an in-cluster controller), every `extend.poll`. The same bounds apply as for
+`extend --until`: `extend.maxTotal`, node expiry (no override), pool budgets and
+stop windows. The answer goes on the Lease: `extend-answered` (the request it
+answers, so it is answered once), then `extend-granted` (the new deadline,
+also in `deadline`) or `extend-refused` (the typed reason). A read or write
+failure leaves the request unanswered for the next poll. The Lease records the
+policy in force: `extend-requests: enabled|disabled` and `extend-max-total`.
+Off: `extend.requests.enabled: false`.
 
 ### The carve fixtures
 

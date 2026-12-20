@@ -12,6 +12,12 @@ pub const DEADLINE: &str = "ensaio.pleme.io/deadline";
 pub const NODEPOOL_LABEL: &str = "karpenter.sh/nodepool";
 pub const NODEPOOL_RESOURCE: &str = "nodepool.v1.karpenter.sh";
 pub const NODECLAIM_RESOURCE: &str = "nodeclaims.karpenter.sh";
+pub const REQUEST: &str = "ensaio.pleme.io/extend-request";
+pub const ANSWERED: &str = "ensaio.pleme.io/extend-answered";
+pub const GRANTED: &str = "ensaio.pleme.io/extend-granted";
+pub const REFUSED: &str = "ensaio.pleme.io/extend-refused";
+pub const REQUESTS: &str = "ensaio.pleme.io/extend-requests";
+pub const MAX_TOTAL: &str = "ensaio.pleme.io/extend-max-total";
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -373,4 +379,39 @@ pub fn pick_run(leases: &[Value], operator: &str, run: Option<&str>) -> Result<S
             many.join(", ")
         )),
     }
+}
+
+fn annotation<'a>(lease: &'a Value, key: &str) -> Option<&'a str> {
+    lease
+        .pointer("/metadata/annotations")
+        .and_then(|a| a.get(key))
+        .and_then(Value::as_str)
+}
+
+#[must_use]
+pub fn pending_request(lease: &Value) -> Option<&str> {
+    annotation(lease, REQUEST)
+        .map(str::trim)
+        .filter(|r| !r.is_empty() && annotation(lease, ANSWERED) != Some(*r))
+}
+
+pub fn parse_request(raw: &str) -> Result<DateTime<Utc>, String> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|t| t.with_timezone(&Utc))
+        .map_err(|e| format!("refused: {REQUEST} `{raw}` is not an RFC3339 time: {e}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    Granted(String),
+    Refused(String),
+}
+
+#[must_use]
+pub fn answer_patch(request: &str, answer: &Answer) -> Value {
+    let (granted, refused) = match answer {
+        Answer::Granted(until) => (json!(until), Value::Null),
+        Answer::Refused(why) => (Value::Null, json!(why)),
+    };
+    json!({"metadata": {"annotations": {ANSWERED: request, GRANTED: granted, REFUSED: refused}}})
 }

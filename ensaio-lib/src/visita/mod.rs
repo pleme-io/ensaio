@@ -45,6 +45,7 @@ pub mod judge;
 pub mod lease;
 pub mod ledger;
 pub mod manifest;
+pub mod params;
 pub mod pipeline;
 pub mod reap;
 pub mod run;

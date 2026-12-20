@@ -100,6 +100,10 @@ pub struct VisitaSpec {
     pub rungs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_waiver: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<super::params::Param>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bound: std::collections::BTreeMap<String, super::params::Bound>,
 }
 
 /// A set of objects that make up part of the natural state.

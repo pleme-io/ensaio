@@ -16,6 +16,7 @@ pub const FIXTURES: &str = "ensaio.pleme.io/fixtures";
 pub const RUN: &str = "ensaio.pleme.io/run";
 pub const PLAN: &str = "plan.json";
 pub const RENEWAL: &str = "ensaio.pleme.io/renewal";
+pub const PARAMS: &str = "ensaio.pleme.io/params";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -61,6 +62,8 @@ pub struct LeaseRequest {
     pub fixtures: Vec<String>,
     #[serde(default = "fixed")]
     pub renewal: Renewal,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub in_force: std::collections::BTreeMap<String, String>,
 }
 
 fn fixed() -> Renewal {
@@ -131,7 +134,22 @@ impl LeaseRequest {
             spec: spec.name.clone(),
             fixtures: spec.fixtures.iter().map(|f| f.name.clone()).collect(),
             renewal: Renewal::Fixed,
+            in_force: if spec.bound.is_empty() {
+                std::collections::BTreeMap::new()
+            } else {
+                std::collections::BTreeMap::from([(
+                    PARAMS.to_string(),
+                    serde_json::to_string(&super::params::in_force(&spec.bound))
+                        .unwrap_or_default(),
+                )])
+            },
         }
+    }
+
+    #[must_use]
+    pub fn in_force(mut self, key: &str, value: impl Into<String>) -> Self {
+        self.in_force.insert(key.into(), value.into());
+        self
     }
 
     #[must_use]
@@ -147,7 +165,7 @@ impl LeaseRequest {
 
     #[must_use]
     pub fn object(&self, now: DateTime<Utc>) -> Value {
-        json!({
+        let mut o = json!({
             "apiVersion": "coordination.k8s.io/v1",
             "kind": "Lease",
             "metadata": {
@@ -168,7 +186,11 @@ impl LeaseRequest {
                 "acquireTime": micro(now),
                 "renewTime": micro(now),
             },
-        })
+        });
+        for (k, v) in &self.in_force {
+            o["metadata"]["annotations"][k] = json!(v);
+        }
+        o
     }
 
     #[must_use]

@@ -219,6 +219,8 @@ pub struct OperatorEnvironment<'a> {
     lease_lost: RefCell<Option<String>>,
     stop_windows: Vec<super::stopwindow::StopWindow>,
     credential_gate: Option<CredentialGate<'a>>,
+    extend_requests: Option<(Duration, String)>,
+    request_seen: RefCell<Option<Instant>>,
 }
 
 pub type CredentialGate<'a> = Box<dyn Fn(chrono::DateTime<chrono::Utc>) -> Option<String> + 'a>;
@@ -258,7 +260,15 @@ impl<'a> OperatorEnvironment<'a> {
             lease_lost: RefCell::new(None),
             stop_windows: Vec::new(),
             credential_gate: None,
+            extend_requests: None,
+            request_seen: RefCell::new(None),
         }
+    }
+
+    #[must_use]
+    pub fn with_extend_requests(mut self, cap: Duration, operator: &str) -> Self {
+        self.extend_requests = Some((cap, operator.to_string()));
+        self
     }
 
     #[must_use]
@@ -853,6 +863,7 @@ impl<'a> OperatorEnvironment<'a> {
     /// show it.
     pub fn tick(&self) {
         self.renew_lease();
+        let _ = self.answer_extend_request();
         self.probe_guard();
         let due: Vec<usize> = self
             .recorders
