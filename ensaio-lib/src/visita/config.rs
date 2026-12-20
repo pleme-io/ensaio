@@ -36,6 +36,7 @@ pub enum FixtureClass {
     Signal,
     AwsFis,
     Ec2ForceStop,
+    InClusterReaper,
 }
 
 impl FixtureClass {
@@ -67,6 +68,7 @@ impl FixtureClass {
         Self::Signal,
         Self::AwsFis,
         Self::Ec2ForceStop,
+        Self::InClusterReaper,
     ];
 
     #[must_use]
@@ -99,6 +101,7 @@ impl FixtureClass {
             Action::Signal { .. } => Self::Signal,
             Action::AwsFis { .. } => Self::AwsFis,
             Action::Ec2ForceStop { .. } => Self::Ec2ForceStop,
+            Action::InClusterReaper { .. } => Self::InClusterReaper,
         }
     }
 
@@ -273,6 +276,7 @@ pub struct ReaperPolicy {
     pub enabled: bool,
     pub every: String,
     pub acquire_grace: String,
+    pub in_cluster: InClusterReaper,
 }
 
 impl Default for ReaperPolicy {
@@ -281,7 +285,75 @@ impl Default for ReaperPolicy {
             enabled: true,
             every: "1m".into(),
             acquire_grace: "15m".into(),
+            in_cluster: InClusterReaper::default(),
         }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InClusterReaper {
+    pub enabled: bool,
+    pub tiers: Vec<Tier>,
+    pub image: String,
+    pub schedule: String,
+    pub grace: String,
+    pub owners: Vec<super::incluster::OwnerRule>,
+}
+
+impl Default for InClusterReaper {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tiers: vec![Tier::Staging],
+            image: String::new(),
+            schedule: "*/2 * * * *".into(),
+            grace: "5m".into(),
+            owners: vec![super::incluster::OwnerRule::default()],
+        }
+    }
+}
+
+impl InClusterReaper {
+    #[must_use]
+    pub fn grace_secs(&self) -> u64 {
+        humantime::parse_duration(&self.grace).map_or(300, |d| d.as_secs())
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum OnBlind {
+    #[default]
+    Refuse,
+    Warn,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CredentialPreflight {
+    pub enabled: bool,
+    pub margin: String,
+    pub blind: OnBlind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+impl Default for CredentialPreflight {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            margin: "15m".into(),
+            blind: OnBlind::Refuse,
+            profile: None,
+        }
+    }
+}
+
+impl CredentialPreflight {
+    #[must_use]
+    pub fn margin(&self) -> std::time::Duration {
+        humantime::parse_duration(&self.margin).unwrap_or(std::time::Duration::from_secs(900))
     }
 }
 
@@ -428,6 +500,7 @@ pub struct VisitaConfig {
     pub extend: ExtendPolicy,
     pub reaper: ReaperPolicy,
     pub interrupt: InterruptPolicy,
+    pub credential: CredentialPreflight,
 }
 
 pub const APP: &str = "visita";
@@ -519,10 +592,26 @@ impl VisitaConfig {
             ("extend.poll", &self.extend.poll),
             ("reaper.every", &self.reaper.every),
             ("reaper.acquireGrace", &self.reaper.acquire_grace),
+            ("reaper.inCluster.grace", &self.reaper.in_cluster.grace),
+            ("credential.margin", &self.credential.margin),
         ] {
             if humantime::parse_duration(v).is_err() {
                 errs.push(format!("{k} `{v}` is not a duration"));
             }
+        }
+        if self.reaper.in_cluster.enabled
+            && self.reaper.in_cluster.schedule.split_whitespace().count() != 5
+        {
+            errs.push(format!(
+                "reaper.inCluster.schedule `{}` is not a five-field cron schedule",
+                self.reaper.in_cluster.schedule
+            ));
+        }
+        if self.reaper.in_cluster.enabled
+            && !self.reaper.in_cluster.image.is_empty()
+            && let Some(why) = super::incluster::image_refusal(&self.reaper.in_cluster.image)
+        {
+            errs.push(why);
         }
         if self.simulation.enabled && humantime::parse_duration(&self.simulation.max_age).is_err() {
             errs.push(format!(

@@ -163,6 +163,13 @@ pub enum VisitaCommand {
         #[arg(long)]
         kubeconfig: Option<PathBuf>,
     },
+    #[command(
+        about = "Run inside the target cluster as the in-cluster reaper's CronJob: read the run's visita Lease and, once past its deadline or lapsed, delete exactly what the plan names (NodePools, carved namespaces, owner-labelled namespaces), then the Lease, then the reaper's own namespace. Exit 0 = held or swept, 1 = a delete failed"
+    )]
+    ReapCluster {
+        #[arg(long)]
+        plan: PathBuf,
+    },
 }
 
 pub struct Loaded {
@@ -433,9 +440,17 @@ pub fn dispatch(cmd: VisitaCommand) -> anyhow::Result<i32> {
             evidence,
             kubeconfig,
         } => {
-            let loaded = load(&path, &allow_context, &target, &config, &flags)?;
+            let mut loaded = load(&path, &allow_context, &target, &config, &flags)?;
+            let run_id = super::lease::run_id(&loaded.spec.name, chrono::Utc::now());
+            if let Some(why) = install_in_cluster_reaper(&mut loaded, &run_id)? {
+                eprintln!("{why}");
+                return Ok(2);
+            }
+            if let Some(why) = credential_preflight(&loaded, kubeconfig.as_deref())? {
+                eprintln!("{why}");
+                return Ok(2);
+            }
             let spec = &loaded.spec;
-            let run_id = super::lease::run_id(&spec.name, chrono::Utc::now());
             let run_dir = super::lease::run_dir(&super::config::state_home(), &run_id);
             let dir = match (&evidence, &loaded.target) {
                 (Some(e), _) => e.clone(),
@@ -564,6 +579,7 @@ pub fn dispatch(cmd: VisitaCommand) -> anyhow::Result<i32> {
             &flags,
             kubeconfig.as_ref(),
         ),
+        VisitaCommand::ReapCluster { plan } => reap_cluster(&plan),
         VisitaCommand::Extend {
             run,
             by,
@@ -589,6 +605,86 @@ pub fn dispatch(cmd: VisitaCommand) -> anyhow::Result<i32> {
             kubeconfig.as_ref(),
         ),
     }
+}
+
+fn install_in_cluster_reaper(loaded: &mut Loaded, run_id: &str) -> anyhow::Result<Option<String>> {
+    let Some((name, t)) = loaded.target.clone() else {
+        return Ok(None);
+    };
+    let cfg = &loaded.config;
+    let rc = &cfg.reaper.in_cluster;
+    if !super::incluster::eligible(rc, t.tier, cfg.lease.enabled) {
+        return Ok(None);
+    }
+    if let Some(why) = super::incluster::image_refusal(&rc.image) {
+        return Ok(Some(format!(
+            "target `{name}` ({:?}) is not runnable before any write: {why}",
+            t.tier
+        )));
+    }
+    let ttl = humantime::parse_duration(&cfg.lease.ttl)?;
+    let reaper = super::incluster::plan_of(
+        &loaded.spec,
+        &super::incluster::Params {
+            run: run_id,
+            context: &t.context,
+            lease_namespace: &cfg.lease_namespace(&t),
+            ttl_secs: ttl.as_secs(),
+            grace_secs: rc.grace_secs(),
+            image: &rc.image,
+            schedule: &rc.schedule,
+            rules: &rc.owners,
+        },
+    );
+    eprintln!(
+        "run {run_id}: in-cluster reaper {} on {name}: nodepools {:?}, namespaces {:?}, owners {:?}",
+        reaper.plan.home, reaper.plan.nodepools, reaper.plan.namespaces, reaper.plan.owners
+    );
+    super::incluster::install(&mut loaded.spec, &t.context, reaper);
+    Ok(None)
+}
+
+fn credential_preflight(loaded: &Loaded, kubeconfig: Option<&Path>) -> anyhow::Result<Option<String>> {
+    let cfg = &loaded.config.credential;
+    let ctx = loaded
+        .target
+        .as_ref()
+        .map(|(_, t)| t.context.clone())
+        .or_else(|| loaded.spec.contexts().first().map(ToString::to_string));
+    let Some(ctx) = ctx else {
+        return Ok(None);
+    };
+    let end = chrono::Utc::now()
+        + chrono::Duration::from_std(loaded.spec.held_for()).unwrap_or_default();
+    match super::credential::preflight(cfg, kubeconfig, &ctx, end, "the run") {
+        super::credential::Preflight::Refused { reason } => Ok(Some(reason)),
+        super::credential::Preflight::Warned { reason } => {
+            eprintln!("warning: {reason}");
+            Ok(None)
+        }
+        super::credential::Preflight::Clear { expiry } => {
+            eprintln!("credential: {}", serde_json::to_string(&expiry)?);
+            Ok(None)
+        }
+        super::credential::Preflight::Off => Ok(None),
+    }
+}
+
+fn reap_cluster(plan_path: &Path) -> anyhow::Result<i32> {
+    let plan = super::incluster::read_plan(plan_path).map_err(|e| anyhow::anyhow!(e))?;
+    let sweep = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(async {
+            let client = kube::Client::try_default()
+                .await
+                .map_err(|e| anyhow::anyhow!("in-cluster client: {e}"))?;
+            let cluster = super::incluster::KubeCluster { client };
+            Ok::<_, anyhow::Error>(
+                super::incluster::sweep(&plan, &cluster, chrono::Utc::now()).await,
+            )
+        })
+    })?;
+    println!("{}", serde_json::to_string(&sweep)?);
+    Ok(i32::from(sweep.failed()))
 }
 
 fn lease_site(
@@ -679,10 +775,24 @@ fn extend(
         .and_then(|t| cfg.targets.get(t))
         .map(|t| t.stop_windows.clone())
         .unwrap_or_default();
+    let gate_cfg = cfg.credential.clone();
+    let gate_ctx = plan.lease.as_ref().map(|l| l.context.clone());
+    let gate_kube = kubeconfig.cloned();
     let env = OperatorEnvironment::new(Operator::new(runner, &ev, kubeconfig.cloned()))
         .with_run(&plan.run)
         .with_plan(dir.clone(), plan.clone())
-        .with_stop_windows(windows);
+        .with_stop_windows(windows)
+        .with_credential_gate(Box::new(move |end| {
+            let ctx = gate_ctx.as_deref()?;
+            match super::credential::preflight(&gate_cfg, gate_kube.as_deref(), ctx, end, "the extended hold") {
+                super::credential::Preflight::Refused { reason } => Some(reason),
+                super::credential::Preflight::Warned { reason } => {
+                    eprintln!("warning: {reason}");
+                    None
+                }
+                _ => None,
+            }
+        }));
     match env.extend(&plan, ask, cfg.extend.cap(), a.allow_node_expiry, &operator) {
         Ok(r) => {
             println!("{}", serde_json::to_string_pretty(&r)?);

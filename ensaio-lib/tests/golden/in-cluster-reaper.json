@@ -1,0 +1,273 @@
+[
+  {
+    "apiVersion": "v1",
+    "kind": "Namespace",
+    "metadata": {
+      "labels": {
+        "app.kubernetes.io/name": "ensaio-reaper",
+        "ensaio.pleme.io/run": "reap-20261220t013500z"
+      },
+      "name": "ensaio-reaper-reap-20261220t013500z"
+    }
+  },
+  {
+    "apiVersion": "v1",
+    "automountServiceAccountToken": true,
+    "kind": "ServiceAccount",
+    "metadata": {
+      "labels": {
+        "app.kubernetes.io/name": "ensaio-reaper",
+        "ensaio.pleme.io/run": "reap-20261220t013500z"
+      },
+      "name": "ensaio-reaper",
+      "namespace": "ensaio-reaper-reap-20261220t013500z",
+      "ownerReferences": [
+        {
+          "apiVersion": "v1",
+          "blockOwnerDeletion": false,
+          "kind": "Namespace",
+          "name": "ensaio-reaper-reap-20261220t013500z",
+          "uid": "uid-home"
+        }
+      ]
+    }
+  },
+  {
+    "apiVersion": "v1",
+    "data": {
+      "plan.json": "{\n  \"run\": \"reap-20261220t013500z\",\n  \"lease\": {\n    \"namespace\": \"visita\",\n    \"name\": \"visita-reap-20261220t013500z\"\n  },\n  \"ttlSecs\": 3600,\n  \"graceSecs\": 300,\n  \"home\": \"ensaio-reaper-reap-20261220t013500z\",\n  \"clusterRole\": \"ensaio-reaper-reap-20261220t013500z\",\n  \"nodepools\": [\n    \"lab-isolated\"\n  ],\n  \"namespaces\": [\n    \"carved\"\n  ],\n  \"owners\": [\n    {\n      \"label\": \"environments.lab.example/environment\",\n      \"values\": [\n        \"acme\",\n        \"env-acme\"\n      ]\n    }\n  ]\n}"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+      "labels": {
+        "app.kubernetes.io/name": "ensaio-reaper",
+        "ensaio.pleme.io/run": "reap-20261220t013500z"
+      },
+      "name": "ensaio-reaper-plan",
+      "namespace": "ensaio-reaper-reap-20261220t013500z",
+      "ownerReferences": [
+        {
+          "apiVersion": "v1",
+          "blockOwnerDeletion": false,
+          "kind": "Namespace",
+          "name": "ensaio-reaper-reap-20261220t013500z",
+          "uid": "uid-home"
+        }
+      ]
+    }
+  },
+  {
+    "apiVersion": "rbac.authorization.k8s.io/v1",
+    "kind": "ClusterRole",
+    "metadata": {
+      "labels": {
+        "app.kubernetes.io/name": "ensaio-reaper",
+        "ensaio.pleme.io/run": "reap-20261220t013500z"
+      },
+      "name": "ensaio-reaper-reap-20261220t013500z",
+      "ownerReferences": [
+        {
+          "apiVersion": "v1",
+          "blockOwnerDeletion": false,
+          "kind": "Namespace",
+          "name": "ensaio-reaper-reap-20261220t013500z",
+          "uid": "uid-home"
+        }
+      ]
+    },
+    "rules": [
+      {
+        "apiGroups": [
+          "coordination.k8s.io"
+        ],
+        "resourceNames": [
+          "visita-reap-20261220t013500z"
+        ],
+        "resources": [
+          "leases"
+        ],
+        "verbs": [
+          "get",
+          "delete"
+        ]
+      },
+      {
+        "apiGroups": [
+          "karpenter.sh"
+        ],
+        "resourceNames": [
+          "lab-isolated"
+        ],
+        "resources": [
+          "nodepools"
+        ],
+        "verbs": [
+          "get",
+          "delete"
+        ]
+      },
+      {
+        "apiGroups": [
+          ""
+        ],
+        "resourceNames": [
+          "carved",
+          "ensaio-reaper-reap-20261220t013500z"
+        ],
+        "resources": [
+          "namespaces"
+        ],
+        "verbs": [
+          "get",
+          "delete"
+        ]
+      },
+      {
+        "apiGroups": [
+          ""
+        ],
+        "resources": [
+          "namespaces"
+        ],
+        "verbs": [
+          "list",
+          "delete"
+        ]
+      }
+    ]
+  },
+  {
+    "apiVersion": "rbac.authorization.k8s.io/v1",
+    "kind": "ClusterRoleBinding",
+    "metadata": {
+      "labels": {
+        "app.kubernetes.io/name": "ensaio-reaper",
+        "ensaio.pleme.io/run": "reap-20261220t013500z"
+      },
+      "name": "ensaio-reaper-reap-20261220t013500z",
+      "ownerReferences": [
+        {
+          "apiVersion": "v1",
+          "blockOwnerDeletion": false,
+          "kind": "Namespace",
+          "name": "ensaio-reaper-reap-20261220t013500z",
+          "uid": "uid-home"
+        }
+      ]
+    },
+    "roleRef": {
+      "apiGroup": "rbac.authorization.k8s.io",
+      "kind": "ClusterRole",
+      "name": "ensaio-reaper-reap-20261220t013500z"
+    },
+    "subjects": [
+      {
+        "kind": "ServiceAccount",
+        "name": "ensaio-reaper",
+        "namespace": "ensaio-reaper-reap-20261220t013500z"
+      }
+    ]
+  },
+  {
+    "apiVersion": "batch/v1",
+    "kind": "CronJob",
+    "metadata": {
+      "labels": {
+        "app.kubernetes.io/name": "ensaio-reaper",
+        "ensaio.pleme.io/run": "reap-20261220t013500z"
+      },
+      "name": "ensaio-reaper",
+      "namespace": "ensaio-reaper-reap-20261220t013500z",
+      "ownerReferences": [
+        {
+          "apiVersion": "v1",
+          "blockOwnerDeletion": false,
+          "kind": "Namespace",
+          "name": "ensaio-reaper-reap-20261220t013500z",
+          "uid": "uid-home"
+        }
+      ]
+    },
+    "spec": {
+      "concurrencyPolicy": "Forbid",
+      "failedJobsHistoryLimit": 1,
+      "jobTemplate": {
+        "spec": {
+          "activeDeadlineSeconds": 300,
+          "backoffLimit": 0,
+          "template": {
+            "metadata": {
+              "labels": {
+                "app.kubernetes.io/name": "ensaio-reaper",
+                "ensaio.pleme.io/run": "reap-20261220t013500z"
+              }
+            },
+            "spec": {
+              "containers": [
+                {
+                  "args": [
+                    "visita",
+                    "reap-cluster",
+                    "--plan",
+                    "/etc/ensaio-reaper/plan.json"
+                  ],
+                  "image": "registry.lab.example/ensaio@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                  "imagePullPolicy": "IfNotPresent",
+                  "name": "reaper",
+                  "resources": {
+                    "limits": {
+                      "memory": "128Mi"
+                    },
+                    "requests": {
+                      "cpu": "10m",
+                      "memory": "32Mi"
+                    }
+                  },
+                  "securityContext": {
+                    "allowPrivilegeEscalation": false,
+                    "capabilities": {
+                      "drop": [
+                        "ALL"
+                      ]
+                    },
+                    "readOnlyRootFilesystem": true
+                  },
+                  "volumeMounts": [
+                    {
+                      "mountPath": "/etc/ensaio-reaper",
+                      "name": "plan",
+                      "readOnly": true
+                    }
+                  ]
+                }
+              ],
+              "restartPolicy": "Never",
+              "securityContext": {
+                "runAsGroup": 1000,
+                "runAsNonRoot": true,
+                "runAsUser": 1000,
+                "seccompProfile": {
+                  "type": "RuntimeDefault"
+                }
+              },
+              "serviceAccountName": "ensaio-reaper",
+              "volumes": [
+                {
+                  "configMap": {
+                    "name": "ensaio-reaper-plan"
+                  },
+                  "name": "plan"
+                }
+              ]
+            }
+          },
+          "ttlSecondsAfterFinished": 600
+        }
+      },
+      "schedule": "*/2 * * * *",
+      "startingDeadlineSeconds": 120,
+      "successfulJobsHistoryLimit": 1,
+      "timeZone": "Etc/UTC"
+    }
+  }
+]

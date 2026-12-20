@@ -169,7 +169,8 @@ impl Action {
             | Self::FillDisk { .. }
             | Self::Signal { .. }
             | Self::AwsFis { .. }
-            | Self::Ec2ForceStop { .. } => false,
+            | Self::Ec2ForceStop { .. }
+            | Self::InClusterReaper { .. } => false,
         }
     }
 }
@@ -657,6 +658,11 @@ pub enum Action {
         #[serde(default)]
         timeout: Option<String>,
     },
+    InClusterReaper {
+        #[serde(default)]
+        context: String,
+        reaper: super::incluster::InCluster,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -753,7 +759,8 @@ impl Action {
             | Self::FillDisk { .. }
             | Self::Signal { .. }
             | Self::AwsFis { .. }
-            | Self::Ec2ForceStop { .. } => None,
+            | Self::Ec2ForceStop { .. }
+            | Self::InClusterReaper { .. } => None,
         }
     }
 
@@ -785,7 +792,8 @@ impl Action {
             | Self::FillDisk { context, .. }
             | Self::Signal { context, .. }
             | Self::AwsFis { context, .. }
-            | Self::Ec2ForceStop { context, .. } => vec![context],
+            | Self::Ec2ForceStop { context, .. }
+            | Self::InClusterReaper { context, .. } => vec![context],
             Self::DispatchWorkflow { .. } => vec![],
         }
     }
@@ -817,7 +825,8 @@ impl Action {
             | Self::FillDisk { context, .. }
             | Self::Signal { context, .. }
             | Self::AwsFis { context, .. }
-            | Self::Ec2ForceStop { context, .. } => {
+            | Self::Ec2ForceStop { context, .. }
+            | Self::InClusterReaper { context, .. } => {
                 if context.is_empty() {
                     *context = ctx.to_string();
                 }
@@ -864,6 +873,7 @@ impl Action {
             }
             Self::AwsFis { .. } => vec!["aws/fis".into()],
             Self::Ec2ForceStop { nodepool, .. } => vec![format!("ec2/{nodepool}")],
+            Self::InClusterReaper { reaper, .. } => vec![format!("ns/{}", reaper.plan.home)],
             Self::RabbitmqCloseConnections {
                 broker_namespace,
                 app_namespace,
@@ -1547,6 +1557,7 @@ fn validate_own_inverse(f: &Fixture, action: &Action, errs: &mut Vec<String>) {
             | Action::IoChaos { .. }
             | Action::TimeChaos { .. }
             | Action::StressChaos { .. }
+            | Action::InClusterReaper { .. }
             | Action::Partition { .. }
             | Action::FillDisk { .. }
             | Action::AwsFis { .. }

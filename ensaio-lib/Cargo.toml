@@ -77,6 +77,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 humantime = { version = "2" }
 cron = { version = "0.17" }
 blake3 = { version = "1" }
+sha1 = { version = "0.10" }
 # The in-place pod resize's pure decisions (resizePolicy restart check,
 # QoS-preserving block, subresource body, convergence), shared with breathe —
 # one home, so visita's reversible resize and breathe's actuators cannot drift.

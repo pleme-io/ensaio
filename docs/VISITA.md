@@ -208,6 +208,18 @@ reaper:
   enabled: true                  # default; a leased run starts `reap --watch --run <id>` beside it
   every: 1m                      # default; the watch interval
   acquireGrace: 15m              # default; a watcher whose run never took its lease exits after this
+  inCluster:
+    enabled: true                # default; off places no in-cluster reaper
+    tiers: [staging]             # default; the tiers whose runs carry one
+    image: ""                    # required when on: <repo>@sha256:<digest> running `ensaio visita reap-cluster`
+    schedule: "*/2 * * * *"      # default
+    grace: 5m                    # default; how long past the deadline or expiry it waits
+    owners:                      # default; namespaces labelled <group>/environment=<name> or env-<name>
+      - {kind: Environment, valuePrefixes: ["", "env-"]}
+credential:
+  enabled: true                  # default; off skips the preflight
+  margin: 15m                    # default
+  blind: refuse                  # default; warn runs when the expiry cannot be read
 interrupt:
   enabled: true                  # default; SIGINT/SIGTERM undo the run, then exit 128+signal
 windows:
@@ -288,6 +300,37 @@ for that run: a lapsed lease is reaped, a released one ends the watch (exit 0).
 `run` starts this watcher for its own lease by default (`reaper.enabled`), in
 its own process group, logging to `<run>/reaper.log`; it needs nothing from the
 run process, so a killed run is still put back.
+
+### In-cluster reaper
+
+The laptop reaper dies with the laptop's credentials. On a target whose tier is
+in `reaper.inCluster.tiers`, `run` places the fixture `in-cluster-reaper` first,
+right after the lease: a namespace `ensaio-reaper-<run>` holding a
+ServiceAccount, a ConfigMap with the plan subset, and a CronJob, plus a
+ClusterRole and ClusterRoleBinding owned by that namespace. Every two minutes
+`ensaio visita reap-cluster` reads the run's Lease with no laptop and no cloud
+credential. Past `ensaio.pleme.io/deadline` plus the grace, or past
+`ensaio.pleme.io/expires` plus the grace with no renewal for a ttl, or with the
+Lease gone, it deletes the plan's NodePools, its carved namespaces and the
+namespaces an Environment of its manifests labels, then the Lease, then its own
+namespace; the rest goes by garbage collection. A failed delete keeps the Lease
+and the reaper for the next tick. The ClusterRole names every lease, pool and
+namespace by `resourceNames`; only the owner-labelled namespaces need an
+unnamed `list` and `delete`. Its own inverse removes it last, before the lease
+is released. A run on such a target with no digest-pinned image is refused
+before any write.
+
+### Credential preflight
+
+`run` and `extend` read the expiry of the AWS profile the target context's
+kubeconfig exec uses (`--profile`, `AWS_PROFILE`, else `credential.profile` or
+the process `AWS_PROFILE`): the SSO token cache entry for its `sso_session` or
+start URL (following `source_profile`), else `aws configure
+export-credentials` `Expiration`. A run whose planned end, or an extend whose
+new end, is later than the expiry minus `credential.margin` is refused before
+any write, naming the profile and the expiry. An unreadable expiry refuses
+(`credential.blind warn` runs anyway). A context with no exec, or a non-AWS
+exec, has nothing to expire.
 
 ### Signals
 

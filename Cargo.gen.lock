@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
-  "cargo_lock_sha256": "4d1921004c70275e6d958bf87ff410a6b00a7f3aef99c9db6aa8f12e34150705",
+  "cargo_lock_sha256": "b0393b5386bda5bbd830d489ae3b59a5fd30b59249107205f1dc2598c19c668d",
   "manifest_sha256": {
     "Cargo.toml": "58bd9e2f2e33df14812f09a9568333d6e374ec2fa38d21775fa5ca0b5acd8eb6",
-    "ensaio-lib/Cargo.toml": "2d55fe9f18ce5886cc5d8316c4b85cda5661c52f6376275bc76b59fac73d6168",
+    "ensaio-lib/Cargo.toml": "3fb9ad75802a3eeb9332a945f62d1d6d4f648dd337465fce5d20e067ab3db8de",
     "ensaio-mcp/Cargo.toml": "aa6add0798a9f5f3ca3a367694c042111758403cad7069939efd79513a9f0146",
     "utsuroi-lifecycle/Cargo.toml": "56a892c927a18fdd02b4dd4c88560a42ca68eb34ba5010576b0b00323413c2f1"
   },
@@ -1553,6 +1553,16 @@
           {
             "name": "serde_yaml_ng",
             "package_key": "serde_yaml_ng-0.10.0",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "sha1",
+            "package_key": "sha1-0.10.7",
             "kind": "normal",
             "features": [],
             "uses_default_features": true,

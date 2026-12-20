@@ -183,6 +183,9 @@ impl OperatorEnvironment<'_> {
         if let Some(c) = super::super::stopwindow::crossing(&self.stop_windows, from, until)? {
             return refused(Refusal::StopWindow(c));
         }
+        if let Some(reason) = self.credential_refusal(until) {
+            return refused(Refusal::Credential { reason });
+        }
 
         let pools = self.live_pools(plan)?;
         for (p, live_pool) in &pools {

@@ -218,7 +218,10 @@ pub struct OperatorEnvironment<'a> {
     interrupt: Option<super::interrupt::Interrupt>,
     lease_lost: RefCell<Option<String>>,
     stop_windows: Vec<super::stopwindow::StopWindow>,
+    credential_gate: Option<CredentialGate<'a>>,
 }
+
+pub type CredentialGate<'a> = Box<dyn Fn(chrono::DateTime<chrono::Utc>) -> Option<String> + 'a>;
 
 impl<'a> OperatorEnvironment<'a> {
     #[must_use]
@@ -254,7 +257,19 @@ impl<'a> OperatorEnvironment<'a> {
             interrupt: None,
             lease_lost: RefCell::new(None),
             stop_windows: Vec::new(),
+            credential_gate: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_credential_gate(mut self, gate: CredentialGate<'a>) -> Self {
+        self.credential_gate = Some(gate);
+        self
+    }
+
+    #[must_use]
+    pub fn credential_refusal(&self, end: chrono::DateTime<chrono::Utc>) -> Option<String> {
+        self.credential_gate.as_ref().and_then(|g| g(end))
     }
 
     #[must_use]
@@ -1740,7 +1755,54 @@ impl<'a> OperatorEnvironment<'a> {
             | Action::Signal { .. }
             | Action::AwsFis { .. }
             | Action::Ec2ForceStop { .. } => self.place_fault(step, a),
+            Action::InClusterReaper { context, reaper } => {
+                self.place_reaper(step, context, reaper)
+            }
         }
+    }
+
+    fn place_reaper(
+        &self,
+        step: &str,
+        context: &str,
+        reaper: &super::incluster::InCluster,
+    ) -> Result<(), String> {
+        let home = &reaper.plan.home;
+        let timeout = Duration::from_secs(300);
+        self.create_objects(
+            step,
+            context,
+            home,
+            &[super::incluster::home_object(reaper)],
+            timeout,
+        )?;
+        let o = ObjectRef {
+            api_version: "v1".into(),
+            kind: "Namespace".into(),
+            name: home.clone(),
+            uid: None,
+        };
+        let uid = self
+            .read_object(&format!("{step}:home"), context, home, &o)?
+            .and_then(|live| {
+                live.pointer("/metadata/uid")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .ok_or_else(|| format!("{step}: namespace {home} has no uid to own the reaper by"))?;
+        self.create_objects(
+            &format!("{step}:{}", super::incluster::OWNED_STEP),
+            context,
+            home,
+            &super::incluster::owned_objects(reaper, &uid),
+            timeout,
+        )?;
+        self.op.evidence().note(&serde_json::json!({
+            "at": now(), "step": step, "in-cluster-reaper": home,
+            "nodepools": reaper.plan.nodepools, "namespaces": reaper.plan.namespaces,
+            "owners": reaper.plan.owners, "lease": reaper.plan.lease,
+        }));
+        Ok(())
     }
 
     fn dispatched_of(&self, step: &str, run_of: &str) -> Result<Dispatched, String> {
@@ -2522,7 +2584,8 @@ impl<'a> OperatorEnvironment<'a> {
             | Action::FillDisk { .. }
             | Action::Signal { .. }
             | Action::AwsFis { .. }
-            | Action::Ec2ForceStop { .. } => Err(format!(
+            | Action::Ec2ForceStop { .. }
+            | Action::InClusterReaper { .. } => Err(format!(
                 "{step}: this action is not invertible from a snapshot (refused at validation; reaching here is a rig defect)"
             )),
         }
@@ -3329,6 +3392,14 @@ impl EnsaioEnvironment for OperatorEnvironment<'_> {
                     }) => self.exec_undo(&step, &place, u),
                     Some(Action::CarveNode { .. }) => self.uncarve_node(&step, &place),
                     Some(Action::ArgocdPause { .. }) => self.argocd_unpause(&step, &place),
+                    Some(Action::InClusterReaper { .. }) => {
+                        let owned = self.delete_created(
+                            &step,
+                            &format!("{place}:{}", super::incluster::OWNED_STEP),
+                        );
+                        let home = self.delete_created(&step, &place);
+                        owned.and(home)
+                    }
                     Some(a) => self
                         .undo_fault(&step, &place, a)
                         .unwrap_or_else(|| self.delete_created(&step, &place)),

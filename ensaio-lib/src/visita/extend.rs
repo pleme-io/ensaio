@@ -98,6 +98,9 @@ pub enum Refusal {
         expired: String,
     },
     StopWindow(super::stopwindow::Crossing),
+    Credential {
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for Refusal {
@@ -158,6 +161,7 @@ impl std::fmt::Display for Refusal {
                 "refused: renewing lease `{lease}` lapsed at {expired}; its holder stopped renewing, so the run is the reaper's"
             ),
             Self::StopWindow(c) => c.fmt(f),
+            Self::Credential { reason } => f.write_str(reason),
         }
     }
 }

@@ -613,7 +613,8 @@ fn footprint(a: &Action, c: &mut Ctx<'_>) {
         | Action::FillDisk { .. }
         | Action::Signal { .. }
         | Action::AwsFis { .. }
-        | Action::Ec2ForceStop { .. } => {}
+        | Action::Ec2ForceStop { .. }
+        | Action::InClusterReaper { .. } => {}
     }
 }
 

@@ -34,6 +34,10 @@ fn kind_of(resource: &str) -> (&'static str, bool) {
         "applications.argoproj.io" => ("Application", false),
         "applicationsets.argoproj.io" => ("ApplicationSet", false),
         "configmap" | "configmaps" => ("ConfigMap", false),
+        "serviceaccount" => ("ServiceAccount", false),
+        "cronjob.v1.batch" => ("CronJob", false),
+        "clusterrole.v1.rbac.authorization.k8s.io" => ("ClusterRole", true),
+        "clusterrolebinding.v1.rbac.authorization.k8s.io" => ("ClusterRoleBinding", true),
         "nodepool.v1.karpenter.sh" | "nodepools.karpenter.sh" => ("NodePool", true),
         "nodeclaims.karpenter.sh" => ("NodeClaim", true),
         other => panic!("fake cluster: unknown resource {other}"),
@@ -41,7 +45,10 @@ fn kind_of(resource: &str) -> (&'static str, bool) {
 }
 
 fn cluster_scoped(kind: &str) -> bool {
-    matches!(kind, "Namespace" | "Node" | "NodePool" | "NodeClaim")
+    matches!(
+        kind,
+        "Namespace" | "Node" | "NodePool" | "NodeClaim" | "ClusterRole" | "ClusterRoleBinding"
+    )
 }
 
 fn merge(target: &mut Value, patch: &Value) {
@@ -2208,4 +2215,105 @@ fn the_reaper_watch_waits_for_the_lease_then_gives_up_when_none_was_taken() {
         }
     );
     assert!(c.get("", "Namespace", "carved").is_some());
+}
+
+fn with_reaper(s: &mut VisitaSpec, run: &str) -> ensaio::visita::incluster::InCluster {
+    let r = ensaio::visita::incluster::plan_of(
+        s,
+        &ensaio::visita::incluster::Params {
+            run,
+            context: "lab-ctx",
+            lease_namespace: "lab",
+            ttl_secs: 600,
+            grace_secs: 300,
+            image: "registry.lab.example/ensaio@sha256:00",
+            schedule: "*/2 * * * *",
+            rules: &[ensaio::visita::incluster::OwnerRule::default()],
+        },
+    );
+    ensaio::visita::incluster::install(s, "lab-ctx", r.clone());
+    r
+}
+
+#[test]
+fn the_in_cluster_reaper_is_placed_owned_by_its_namespace_and_its_inverse_removes_it() {
+    let c = seeded();
+    let mut s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let r = with_reaper(&mut s, "carve-reaper");
+    let dir = scratch("incluster");
+    let ev = Evidence::open(&dir).unwrap();
+    let env = OperatorEnvironment::new(Operator::new(&c, &ev, None)).with_run("carve-reaper");
+    let f = s
+        .fixtures
+        .iter()
+        .find(|f| f.name == ensaio::visita::incluster::FIXTURE)
+        .unwrap();
+    ensaio::EnsaioEnvironment::place_fixture(&env, f).unwrap();
+    let home = c.get("", "Namespace", &r.plan.home).expect("home namespace");
+    let uid = home["metadata"]["uid"].as_str().unwrap().to_string();
+    let role = c.get("", "ClusterRole", &r.plan.cluster_role).expect("cluster role");
+    assert_eq!(role["metadata"]["ownerReferences"][0]["uid"], uid.as_str());
+    let binding = c
+        .get("", "ClusterRoleBinding", &r.plan.cluster_role)
+        .expect("binding");
+    assert_eq!(binding["subjects"][0]["namespace"], r.plan.home.as_str());
+    let cm = c
+        .get(&r.plan.home, "ConfigMap", ensaio::visita::incluster::PLAN_CONFIGMAP)
+        .expect("plan configmap");
+    let rendered: ensaio::visita::incluster::ReaperPlan =
+        serde_json::from_str(cm["data"]["plan.json"].as_str().unwrap()).unwrap();
+    assert_eq!(rendered, r.plan);
+    assert_eq!(rendered.namespaces, vec!["carved".to_string()]);
+    assert!(c.get(&r.plan.home, "CronJob", "ensaio-reaper").is_some());
+    ensaio::EnsaioEnvironment::clean_fixture(&env, f).unwrap();
+    assert!(c.get("", "Namespace", &r.plan.home).is_none());
+    assert_eq!(c.count("ClusterRole"), 0);
+    assert_eq!(c.count("ClusterRoleBinding"), 0);
+    assert_eq!(c.count("CronJob"), 0);
+}
+
+#[test]
+fn a_run_places_the_in_cluster_reaper_first_and_undoes_it_last() {
+    let c = seeded();
+    let mut s = spec(CARVE_NS, r#"(:place "ns")"#);
+    with_reaper(&mut s, "carve-run");
+    let r = run_on(&c, &s, "incluster-run");
+    assert_eq!(r.receipt.verdict, CertVerdict::Certified, "{:#?}", r.restore);
+    assert_eq!(
+        r.placed.first().map(String::as_str),
+        Some(ensaio::visita::incluster::FIXTURE)
+    );
+    assert_eq!(
+        r.undone.last().map(String::as_str),
+        Some(ensaio::visita::incluster::FIXTURE)
+    );
+    assert_eq!(c.count("ClusterRole"), 0);
+}
+
+#[test]
+fn an_extend_whose_end_outlives_the_credential_is_refused_before_any_write() {
+    let c = seeded();
+    let s = spec(CARVE_NS, r#"(:place "ns")"#);
+    let run_dir = held_run(&c, &s, "credext", "carve-cred", 3 * H, Value::Null);
+    let plan = lease::read_plan(&run_dir).unwrap();
+    let ev = Evidence::open(&run_dir.join("extend")).unwrap();
+    let writes = c.writes();
+    let env = OperatorEnvironment::new(Operator::new(&c, &ev, None))
+        .with_run(&plan.run)
+        .with_plan(run_dir.clone(), plan.clone())
+        .with_credential_gate(Box::new(|end| {
+            Some(format!("profile `lab` expires before {end}"))
+        }));
+    match env.extend(&plan, Ask::By(H), 12 * H, false, "alice") {
+        Err(ExtendError::Refused(Refusal::Credential { reason })) => {
+            assert!(reason.contains("profile `lab`"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(c.writes(), writes);
+    let gate = OperatorEnvironment::new(Operator::new(&c, &ev, None))
+        .with_run(&plan.run)
+        .with_plan(run_dir.clone(), plan.clone())
+        .with_credential_gate(Box::new(|_| None));
+    assert!(gate.extend(&plan, Ask::By(H), 12 * H, false, "alice").is_ok());
 }
